@@ -576,6 +576,8 @@ function updateActiveModelLabel({ provider, geminiModel, groqModel, ollamaModel,
   const label =
     provider === 'auto'
       ? 'Auto (No API Key Needed)'
+      : provider === 'pollinations'
+      ? 'Free Keyless Cloud AI'
       : provider === 'ollama'
       ? `Ollama: ${ollamaModel || 'auto-detect'}`
       : provider === 'manual'
@@ -713,7 +715,7 @@ document.getElementById('btn-test-key').addEventListener('click', () => {
       provider,
       model: document.getElementById('input-ollama-model').value.trim(),
     };
-  } else if (provider === 'manual' || provider === 'auto') {
+  } else if (provider === 'manual' || provider === 'auto' || provider === 'pollinations') {
     payload = {
       action: 'testGeminiKey',
       provider,

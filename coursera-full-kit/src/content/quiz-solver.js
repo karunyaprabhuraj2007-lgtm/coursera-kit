@@ -405,17 +405,44 @@
     const scope = getMainScope();
     if (!scope) return null;
 
-    const testIdBtn = scope.querySelector('[data-testid="mark-complete-button"]');
+    const testIdBtn = scope.querySelector(
+      '[data-testid="mark-complete-button"], [data-testid*="mark-complete"]'
+    );
     if (isVisible(testIdBtn)) return testIdBtn;
 
-    const buttons = Array.from(scope.querySelectorAll('button'));
+    const buttons = Array.from(scope.querySelectorAll('button, a[role="button"]'));
+    const matchBtn = buttons.find((btn) => {
+      if (!isVisible(btn)) return false;
+      const txt = normalizeText(btn.innerText || btn.getAttribute('aria-label'));
+      return (
+        /^mark\s*(as\s*)?complete(d)?$/i.test(txt) ||
+        /^complete(\s*(item|lab|activity|lesson))?$/i.test(txt) ||
+        /^i(\s*have)?\s*completed/i.test(txt)
+      );
+    });
+    if (matchBtn) return matchBtn;
+
+    const checkboxes = Array.from(scope.querySelectorAll('input[type="checkbox"]'));
     return (
-      buttons.find((btn) => {
-        if (!isVisible(btn)) return false;
-        const txt = normalizeText(btn.innerText);
-        return /^mark\s*(as\s*)?complete(d)?$/i.test(txt);
+      checkboxes.find((cb) => {
+        if (cb.checked || cb.closest('.rc-Option')) return false;
+        const txt = normalizeText(
+          cb.closest('label')?.innerText || cb.parentElement?.innerText || cb.getAttribute('aria-label')
+        );
+        return /mark\s*(as\s*)?complete/.test(txt);
       }) || null
     );
+  }
+
+  function isPageAlreadyCompleted() {
+    const scope = getMainScope();
+    if (!scope) return false;
+    if (scope.querySelector('[data-testid="completed-badge"]')) return true;
+    const btns = Array.from(scope.querySelectorAll('button'));
+    return btns.some((b) => {
+      const txt = normalizeText(b.innerText);
+      return (b.disabled || b.getAttribute('aria-disabled') === 'true') && /^completed$/i.test(txt);
+    });
   }
 
   function detectExternalLabOrUpload() {
@@ -885,18 +912,18 @@
     root.banner?.show('Full Course Mode: Loading assessment / practical item...', 'info');
     const instructionsBeforeTab = extractPageInstructions();
 
+    if (isPageAlreadyCompleted()) {
+      return { status: 'submitted', questionsCount: 0, warning: 'Already completed.' };
+    }
+
     await ensureSubmissionTabOpen();
     let ready = await waitForQuestionsOrCover(12000);
 
     if (ready.state === 'mark_complete' && ready.btn) {
-      root.banner?.show('Full Course Mode: Marking practical item complete...', 'info');
+      root.banner?.show('Full Course Mode: Marking practical/lab item complete...', 'info');
       ready.btn.click();
       await sleep(1200);
       return { status: 'submitted', questionsCount: 0, warning: 'Marked complete via button.' };
-    }
-
-    if (ready.state === 'manual_lab') {
-      return { status: 'skipped', reason: ready.reason };
     }
 
     if (ready.state === 'cover' && ready.startBtn) {
@@ -914,8 +941,22 @@
       return { status: 'submitted', questionsCount: 0 };
     }
 
-    if (ready.state === 'manual_lab') {
-      return { status: 'skipped', reason: ready.reason };
+    if (ready.state === 'manual_lab' || ready.state === 'none') {
+      // Check if an ungraded lab / widget / discussion can be marked complete via Coursera API
+      const ctx = root.api?.getCourseContext();
+      if (ctx?.itemType && /lab|widget|plugin|discussion|supplement/i.test(ctx.itemType)) {
+        const apiRes = await root.api.markCurrentItemCompleted();
+        if (apiRes?.success) {
+          return { status: 'submitted', questionsCount: 0, warning: 'Lab/widget marked complete via API.' };
+        }
+      }
+      if (ready.state === 'manual_lab') {
+        return { status: 'skipped', reason: ready.reason };
+      }
+      return {
+        status: 'skipped',
+        reason: 'No solvable fields found (locked, already passed, or external lab).',
+      };
     }
 
     if (ready.state !== 'questions') {

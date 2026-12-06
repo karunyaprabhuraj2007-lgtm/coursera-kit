@@ -557,10 +557,14 @@
 
     const { courseSlug, itemType, itemId } = context;
 
-    if (itemType !== 'lecture' && itemType !== 'supplement') {
+    if (
+      itemType !== 'lecture' &&
+      itemType !== 'supplement' &&
+      !/lab|widget|plugin|discussion/i.test(itemType)
+    ) {
       return {
         success: false,
-        error: `Current item type "${itemType}" is an assessment/interactive page — use the AI Quiz Solver tab for quizzes.`,
+        error: `Current item type "${itemType}" is an assessment/quiz page — use the Quiz AI tab.`,
       };
     }
 
@@ -580,8 +584,14 @@
       return { ...result, message: msg, itemType, courseId, userId, itemId };
     }
 
-    const result = await markSupplementCompleted(userId, courseId, itemId);
-    const msg = result.success ? 'Reading marked as completed!' : result.error;
+    if (itemType === 'supplement') {
+      const result = await markSupplementCompleted(userId, courseId, itemId);
+      const msg = result.success ? 'Reading marked as completed!' : result.error;
+      return { ...result, message: msg, itemType, courseId, userId, itemId };
+    }
+
+    const result = await markWidgetCompleted(userId, courseId, courseSlug, itemId);
+    const msg = result.success ? 'Lab / practical item marked as completed!' : result.error;
     return { ...result, message: msg, itemType, courseId, userId, itemId };
   }
 
@@ -681,6 +691,7 @@
     getUserId,
     getCourseSyllabus,
     getDomLinkObject,
+    markWidgetCompleted,
     markCurrentItemCompleted,
     markAllItemsCompleted,
   };

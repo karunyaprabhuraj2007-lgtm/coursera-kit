@@ -219,6 +219,7 @@
           <label for="select-provider">AI Provider</label>
           <select id="select-provider">
             <option value="auto">Auto — No API Key Needed (Recommended)</option>
+            <option value="pollinations">Free Keyless Cloud AI (No Key)</option>
             <option value="ollama">Local Ollama (100% Offline, No Key)</option>
             <option value="manual">No-Key Prompt Bridge (ChatGPT / Gemini Web)</option>
             <option value="gemini">Google Gemini (API Key)</option>
@@ -229,7 +230,7 @@
 
         <!-- Auto / No-Key info -->
         <div id="settings-auto" class="stack">
-          <p class="hint" style="text-align:left;">Tries any saved key → Chrome Built-in AI → Local Ollama (<code>localhost:11434</code>) → No-Key Prompt Bridge overlay on the page.</p>
+          <p class="hint" style="text-align:left;">Tries any saved key &rarr; Chrome Built-in AI &rarr; Local Ollama &rarr; Free Keyless Cloud AI &rarr; No-Key Prompt Bridge fallback.</p>
         </div>
 
         <!-- Ollama Settings -->
@@ -321,7 +322,7 @@
     </section>
 
     <footer class="footer">
-      Coursera Full Kit v1.5 &middot; Works without API key
+      Coursera Full Kit v1.6 &middot; Automatic No-API-Key Mode
     </footer>
   </div>
 

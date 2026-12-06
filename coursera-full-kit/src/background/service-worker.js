@@ -7,6 +7,8 @@ const DEFAULT_MODEL = 'gemini-2.5-flash';
 const DEFAULT_GROQ_MODEL = 'llama-3.3-70b-versatile';
 const GEMINI_API_BASE = 'https://generativelanguage.googleapis.com/v1beta/models';
 const GROQ_ENDPOINT = 'https://api.groq.com/openai/v1/chat/completions';
+const POLLINATIONS_ENDPOINT = 'https://text.pollinations.ai/openai';
+const POLLINATIONS_MODELS = ['openai', 'mistral', 'deepseek'];
 const GEMINI_FALLBACK_MODELS = [
   'gemini-2.5-flash',
   'gemini-2.5-flash-lite',
@@ -663,6 +665,25 @@ async function callLocalOllama({ prompt, preferredModel, maxTokens }) {
   return { text, modelUsed: `Ollama (${model})` };
 }
 
+async function callKeylessPublicAI({ prompt, maxTokens }) {
+  let lastErr = null;
+  for (const model of POLLINATIONS_MODELS) {
+    try {
+      const res = await callOpenAICompatible({
+        endpoint: POLLINATIONS_ENDPOINT,
+        apiKey: '',
+        model,
+        prompt,
+        maxTokens,
+      });
+      return { text: res.text, modelUsed: `Free Cloud AI (${model})` };
+    } catch (err) {
+      lastErr = err;
+    }
+  }
+  throw lastErr || new Error('Free keyless AI endpoint unavailable.');
+}
+
 async function resolveAIConfig(overrides = {}) {
   const stored = await chrome.storage.local.get([
     'aiProvider',
@@ -703,6 +724,15 @@ async function getAIResponse(questionsArray, courseContext, instructionsContext)
 
   if (cfg.provider === 'manual') {
     return { needManualPaste: true, prompt, reason: 'No-Key Prompt Bridge selected.' };
+  }
+
+  if (cfg.provider === 'pollinations') {
+    try {
+      const { text } = await callKeylessPublicAI({ prompt });
+      return { answers: parseJsonArrayFromModel(text) };
+    } catch (err) {
+      return { needManualPaste: true, prompt, reason: err.message };
+    }
   }
 
   if (cfg.provider === 'ollama') {
@@ -807,6 +837,13 @@ async function getAIResponse(questionsArray, courseContext, instructionsContext)
     errors.push(err.message);
   }
 
+  try {
+    const { text } = await callKeylessPublicAI({ prompt });
+    return { answers: parseJsonArrayFromModel(text) };
+  } catch (err) {
+    errors.push(err.message);
+  }
+
   return {
     needManualPaste: true,
     prompt,
@@ -830,6 +867,11 @@ async function testApiConnection(overrides = {}) {
     return { ok: true, model: modelUsed };
   }
 
+  if (cfg.provider === 'pollinations') {
+    const { modelUsed } = await callKeylessPublicAI({ prompt: 'Reply with OK', maxTokens: 8 });
+    return { ok: true, model: modelUsed };
+  }
+
   if (cfg.provider === 'auto') {
     try {
       const { modelUsed } = await callChromeBuiltinAI('Reply with OK');
@@ -844,18 +886,24 @@ async function testApiConnection(overrides = {}) {
       return { ok: true, model: modelUsed };
     } catch (_) {}
     if (cfg.apiKeys?.length > 0) {
-      const { modelUsed } = await callGeminiWithFallback({
-        prompt: 'Reply with OK',
-        apiKeys: cfg.apiKeys,
-        primaryModel: cfg.geminiModel,
-        autoFallback: cfg.autoFallback,
-        maxOutputTokens: 8,
-      });
-      return { ok: true, model: `Gemini (${modelUsed})` };
+      try {
+        const { modelUsed } = await callGeminiWithFallback({
+          prompt: 'Reply with OK',
+          apiKeys: cfg.apiKeys,
+          primaryModel: cfg.geminiModel,
+          autoFallback: cfg.autoFallback,
+          maxOutputTokens: 8,
+        });
+        return { ok: true, model: `Gemini (${modelUsed})` };
+      } catch (_) {}
     }
+    try {
+      const { modelUsed } = await callKeylessPublicAI({ prompt: 'Reply with OK', maxTokens: 8 });
+      return { ok: true, model: modelUsed };
+    } catch (_) {}
     return {
       ok: true,
-      model: 'No-Key Mode Ready (Prompt Bridge active; start Ollama for offline auto-solve)',
+      model: 'No-Key Prompt Bridge Ready',
     };
   }
 
