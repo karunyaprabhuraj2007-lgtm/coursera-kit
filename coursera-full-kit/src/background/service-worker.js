@@ -135,10 +135,16 @@ function createTab(url) {
   });
 }
 
-async function runFullCourseMode({ tabId, courseInput, autoSubmit = true }) {
+async function runFullCourseMode({ tabId, courseInput, autoSubmit = true, quizzesOnly = false }) {
   if (fullCourseState.running) {
     throw new Error('Full Course Mode is already running.');
   }
+
+  const keepAliveTimer = setInterval(() => {
+    try {
+      chrome.runtime.getPlatformInfo(() => {});
+    } catch (_) {}
+  }, 15000);
 
   const cfg = await resolveAIConfig();
   const hasCreds =
@@ -167,9 +173,11 @@ async function runFullCourseMode({ tabId, courseInput, autoSubmit = true }) {
     gradesUrl: targetSlug ? `https://www.coursera.org/learn/${targetSlug}/home/assignments` : null,
     certificateUrl: 'https://www.coursera.org/accomplishments',
     autoSubmit: Boolean(autoSubmit),
-    phase: 'media',
+    phase: quizzesOnly ? 'quizzes' : 'media',
     message: targetSlug
       ? `Opening course "${targetSlug}"...`
+      : quizzesOnly
+      ? 'Phase 2/2: Loading all course quizzes & practical assignments...'
       : 'Phase 1/2: Completing all videos & readings...',
     mediaCurrent: 0,
     mediaTotal: 0,
@@ -198,29 +206,44 @@ async function runFullCourseMode({ tabId, courseInput, autoSubmit = true }) {
       throw new Error('Open a Coursera course page or paste a Coursera course link first.');
     }
 
-    // Phase 1: Complete all lectures, readings & completable widgets and gather assessments
-    const mediaRes = await sendTabMessage(activeTabId, { action: 'runMediaAndGetQuizzes' });
+    // Phase 1: Complete lectures/readings (unless quizzesOnly) and gather assessment list
+    let quizzes = [];
+    let mediaTotal = 0;
+    let mediaCompleted = 0;
+    let resolvedSlug = targetSlug;
 
-    if (fullCourseState.runId !== runId) return;
+    if (quizzesOnly) {
+      const quizRes = await sendTabMessage(activeTabId, { action: 'getQuizzesList' });
+      if (fullCourseState.runId !== runId) return;
+      if (!quizRes?.success) {
+        throw new Error(quizRes?.error || 'Could not load course assessments.');
+      }
+      quizzes = quizRes.quizzes || [];
+      resolvedSlug = quizRes.courseSlug || targetSlug;
+    } else {
+      const mediaRes = await sendTabMessage(activeTabId, { action: 'runMediaAndGetQuizzes' });
 
-    if (!mediaRes?.success) {
-      throw new Error(mediaRes?.error || 'Failed during Phase 1 (videos & readings).');
+      if (fullCourseState.runId !== runId) return;
+
+      if (!mediaRes?.success) {
+        throw new Error(mediaRes?.error || 'Failed during Phase 1 (videos & readings).');
+      }
+
+      if (fullCourseState.stopRequested || mediaRes.summary?.stopped) {
+        await updateFullCourseState({
+          running: false,
+          phase: 'stopped',
+          message: 'Full Course Mode stopped during media completion.',
+        });
+        return;
+      }
+
+      quizzes = mediaRes.quizzes || [];
+      mediaTotal = mediaRes.summary?.total || 0;
+      mediaCompleted = mediaRes.summary?.completed || 0;
+      resolvedSlug = mediaRes.courseSlug || targetSlug;
     }
 
-    if (fullCourseState.stopRequested || mediaRes.summary?.stopped) {
-      await updateFullCourseState({
-        running: false,
-        phase: 'stopped',
-        message: 'Full Course Mode stopped during media completion.',
-      });
-      return;
-    }
-
-    const quizzes = mediaRes.quizzes || [];
-    const mediaTotal = mediaRes.summary?.total || 0;
-    const mediaCompleted = mediaRes.summary?.completed || 0;
-
-    const resolvedSlug = mediaRes.courseSlug || targetSlug;
     const gradesUrl = resolvedSlug
       ? `https://www.coursera.org/learn/${resolvedSlug}/home/assignments`
       : null;
@@ -264,11 +287,18 @@ async function runFullCourseMode({ tabId, courseInput, autoSubmit = true }) {
         () => false
       );
       if (assignmentsReady) {
-        await sleep(1200);
-        const linkRes = await sendTabMessage(activeTabId, { action: 'getDomItemLinks' }).catch(
-          () => null
-        );
-        const liveLinks = linkRes?.links || {};
+        let liveLinks = {};
+        const linkDeadline = Date.now() + 8000;
+        while (Date.now() < linkDeadline) {
+          const linkRes = await sendTabMessage(activeTabId, { action: 'getDomItemLinks' }).catch(
+            () => null
+          );
+          if (linkRes?.links && Object.keys(linkRes.links).length > 0) {
+            liveLinks = linkRes.links;
+            break;
+          }
+          await sleep(500);
+        }
         for (const q of quizzes) {
           if (liveLinks[q.id]) {
             q.url = liveLinks[q.id];
@@ -402,6 +432,8 @@ async function runFullCourseMode({ tabId, courseInput, autoSubmit = true }) {
         autoHideMs: 6000,
       }).catch(() => {});
     }
+  } finally {
+    clearInterval(keepAliveTimer);
   }
 }
 
@@ -751,6 +783,7 @@ chrome.runtime.onMessage.addListener((request, _sender, sendResponse) => {
           tabId: request.tabId,
           courseInput: request.courseInput,
           autoSubmit: request.autoSubmit !== false,
+          quizzesOnly: Boolean(request.quizzesOnly),
         });
         sendResponse({ success: true });
       })

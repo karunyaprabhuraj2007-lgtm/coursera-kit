@@ -207,6 +207,29 @@
       return false;
     }
 
+    if (message.action === 'getQuizzesList') {
+      const context = root.api?.getCourseContext();
+      if (!context) {
+        sendResponse({ success: false, error: 'Open a Coursera course page first.' });
+        return false;
+      }
+
+      root.api
+        .getCourseSyllabus(context.courseSlug)
+        .then((syllabus) => {
+          const quizzes = syllabus.items.filter(
+            (item) => item.category === 'assessment' || item.category === 'widget'
+          );
+          sendResponse({
+            success: true,
+            courseSlug: context.courseSlug,
+            quizzes,
+          });
+        })
+        .catch((err) => sendResponse({ success: false, error: err.message }));
+      return true;
+    }
+
     if (message.action === 'runMediaAndGetQuizzes') {
       const context = root.api?.getCourseContext();
       if (!context) {

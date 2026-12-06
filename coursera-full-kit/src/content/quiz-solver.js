@@ -104,9 +104,9 @@
     const scope = getMainScope();
     if (!scope) return [];
 
-    // Tier 1: Standard Coursera question containers
+    // Tier 1: Standard Coursera question containers (search full document like reference solver)
     const primaryBlocks = Array.from(
-      scope.querySelectorAll(
+      document.querySelectorAll(
         '.css-1erl2aq, .css-12u8wr5, [data-testid^="part-Submission_"]'
       )
     );
@@ -379,14 +379,16 @@
 
     const candidates = Array.from(scope.querySelectorAll('button, a[role="button"]'));
     const startPatterns = [
-      /^start(\s*(assignment|quiz|exam|assessment|practice))?$/i,
-      /^resume(\s*(assignment|quiz|exam|submission))?$/i,
-      /^try\s*again$/i,
-      /^retake(\s*(assignment|quiz|exam))?$/i,
-      /^create\s*submission$/i,
-      /^edit\s*submission$/i,
-      /^open\s*assessment$/i,
-      /^attempt$/i,
+      /^start(\s*(the|this|practice|graded)?\s*(assignment|quiz|exam|assessment|practice|test))?/i,
+      /^resume(\s*(the|this|practice|graded)?\s*(assignment|quiz|exam|submission|assessment))?/i,
+      /^try\s*again/i,
+      /^retake(\s*(assignment|quiz|exam|assessment))?/i,
+      /^create\s*submission/i,
+      /^edit\s*submission/i,
+      /^go\s*to\s*(assignment|assessment|quiz)/i,
+      /^open\s*(assignment|assessment)/i,
+      /^begin(\s*(assignment|quiz|exam|assessment))?/i,
+      /^attempt/i,
       /^continue(\s*(assignment|submission))?$/i,
     ];
 
@@ -458,14 +460,15 @@
 
   function findSubmitButton(scope = document, { allowPreview = false } = {}) {
     const testIdMatch = scope.querySelector(
-      '[data-testid="submit-button"], [data-testid="assignment-submit-button"]'
+      '[data-testid="submit-button"], [data-testid="assignment-submit-button"], button[type="submit"]'
     );
     if (isVisible(testIdMatch)) return testIdMatch;
 
     const buttons = Array.from(scope.querySelectorAll('button'));
     const submitPatterns = [
       /^submit$/i,
-      /^submit\s*(assignment|quiz|exam|answers|for\s*review)$/i,
+      /^submit\s*(assignment|quiz|exam|answers|work|for\s*review)$/i,
+      /^turn\s*in/i,
       /^review\s*and\s*submit$/i,
       /^yes,\s*submit$/i,
       /^confirm(\s*submit)?$/i,
@@ -595,10 +598,30 @@
 
   async function solveCurrentQuiz(
     courseContext,
-    { autoSubmit = false, instructionsContext = '' } = {}
+    { autoSubmit = false, instructionsContext = '', openCoverIfNeeded = true } = {}
   ) {
+    const preInstructions = instructionsContext || extractPageInstructions();
     await ensureSubmissionTabOpen();
-    const fullInstructions = instructionsContext || extractPageInstructions();
+
+    if (openCoverIfNeeded && scrapeAssessment().length === 0) {
+      const ready = await waitForQuestionsOrCover(3500);
+      if (ready.state === 'mark_complete' && ready.btn) {
+        ready.btn.click();
+        await sleep(1200);
+        root.banner?.show('Marked practical item complete!', 'success', 4000);
+        return { success: true, submitted: true, count: 0, applied: 0 };
+      }
+      if (ready.state === 'cover' && ready.startBtn) {
+        root.banner?.show('Opening assessment attempt...', 'info');
+        checkHonorCodeBoxes();
+        ready.startBtn.click();
+        await sleep(1200);
+        await ensureSubmissionTabOpen();
+        await waitForQuestionsOrCover(8000);
+      }
+    }
+
+    const fullInstructions = preInstructions || extractPageInstructions();
 
     const questions = scrapeAssessment();
     if (!questions || questions.length === 0) {
@@ -609,7 +632,7 @@
       };
     }
 
-    root.banner?.show(`Analyzing ${questions.length} item(s) with Gemini AI...`, 'info');
+    root.banner?.show(`Analyzing ${questions.length} item(s) with AI...`, 'info');
 
     try {
       const apiQuestions = questions.map(({ entryIndex, ...rest }) => rest);

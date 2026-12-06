@@ -377,10 +377,18 @@
       return { typeName: rawType, category: 'supplement', route: 'supplement' };
     }
 
-    const widgetTypes = ['ungradedwidget', 'discussionprompt', 'ungradedlti', 'notebook'];
+    const widgetTypes = [
+      'ungradedwidget',
+      'discussionprompt',
+      'ungradedlti',
+      'ungradedplugin',
+      'notebook',
+    ];
     if (widgetTypes.some((t) => lower.includes(t))) {
       const route = lower.includes('discussion')
         ? 'discussionPrompt'
+        : lower.includes('plugin')
+        ? 'ungradedPlugin'
         : lower.includes('lti') || lower.includes('lab')
         ? 'ungradedLab'
         : 'supplement';
@@ -392,30 +400,54 @@
       'exam',
       'gradedquiz',
       'practicequiz',
+      'summativequiz',
       'staffgraded',
       'ungradedassignment',
+      'assignment',
       'phasedpeer',
       'peer',
+      'splitpeer',
+      'teammatereview',
       'programming',
       'gradedlti',
       'lti',
+      'gradedplugin',
+      'plugin',
+      'project',
+      'lab',
+      'wiseflow',
+      'assessment',
+      'challenge',
     ];
-    if (assessmentTypes.some((t) => lower.includes(t))) {
+    const itemNameLower = String(item?.name || item?.originalName || '').toLowerCase();
+    const nameLooksLikeAssessment =
+      /quiz|exam|assignment|practical|practice|lab|project|peer|challenge|assessment|test/.test(
+        itemNameLower
+      );
+
+    if (assessmentTypes.some((t) => lower.includes(t)) || nameLooksLikeAssessment) {
       const route = lower.includes('exam')
         ? 'exam'
         : lower.includes('programming')
         ? 'programming'
+        : lower.includes('teammatereview')
+        ? 'teammate-review'
         : lower.includes('peer')
         ? 'peer'
-        : lower.includes('staffgraded') || lower.includes('ungradedassignment')
+        : lower.includes('staffgraded') ||
+          lower.includes('ungradedassignment') ||
+          lower.includes('assignment')
         ? 'assignment-submission'
-        : lower.includes('lti')
+        : lower.includes('plugin')
+        ? 'ungradedPlugin'
+        : lower.includes('lti') || lower.includes('lab')
         ? 'ungradedLab'
         : 'quiz';
       return { typeName: rawType, category: 'assessment', route };
     }
 
-    return { typeName: rawType, category: 'other', route: 'supplement' };
+    // Never silently drop unknown item types: try widget API first, and visit in Phase 2 if needed
+    return { typeName: rawType, category: 'widget', route: 'assignment-submission' };
   }
 
   function buildDomLinkMap() {

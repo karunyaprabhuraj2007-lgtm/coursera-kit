@@ -281,10 +281,15 @@ async function loadContext() {
 
 // ===== FULL COURSE MODE (1-CLICK) =====
 
-document.getElementById('btn-full-course').addEventListener('click', async () => {
+async function startOrchestrator({ quizzesOnly = false } = {}) {
   hideAlert();
   const autoSubmit = document.getElementById('chk-auto-submit').checked;
   const courseInput = document.getElementById('input-course-url').value.trim();
+
+  const triggerBtnId = quizzesOnly ? 'btn-quizzes-only' : 'btn-full-course';
+  const defaultLabel = quizzesOnly
+    ? 'All Quizzes & Practical Assignments Only'
+    : 'Complete Entire Course (All-in-One)';
 
   try {
     const courseraTab = await getActiveCourseraTab();
@@ -296,32 +301,43 @@ document.getElementById('btn-full-course').addEventListener('click', async () =>
 
     const targetTabId = courseInput ? currentTab?.id || null : courseraTab.id;
 
-    setLoading('btn-full-course', true, 'Starting Full Course Mode...');
+    setLoading(triggerBtnId, true, 'Starting...');
     chrome.runtime.sendMessage(
-      { action: 'startFullCourseMode', tabId: targetTabId, courseInput, autoSubmit },
+      { action: 'startFullCourseMode', tabId: targetTabId, courseInput, autoSubmit, quizzesOnly },
       (res) => {
+        if (quizzesOnly) setLoading(triggerBtnId, false, defaultLabel);
         if (!res?.success) {
           setLoading('btn-full-course', false, 'Complete Entire Course (All-in-One)');
-          showAlert('error', res?.error || 'Could not start Full Course Mode.');
+          showAlert('error', res?.error || 'Could not start.');
           return;
         }
         updateFullCourseUI({
           running: true,
-          phase: 'media',
+          phase: quizzesOnly ? 'quizzes' : 'media',
           mediaCurrent: 0,
           mediaTotal: 0,
           quizzes: [],
           results: [],
-          message: courseInput
+          message: quizzesOnly
+            ? 'Loading all course quizzes & practical assignments...'
+            : courseInput
             ? 'Opening course & starting Phase 1...'
             : 'Phase 1/2: Completing all videos & readings...',
         });
       }
     );
   } catch (err) {
-    setLoading('btn-full-course', false, 'Complete Entire Course (All-in-One)');
+    setLoading(triggerBtnId, false, defaultLabel);
     showAlert('error', err.message);
   }
+}
+
+document.getElementById('btn-full-course').addEventListener('click', () => {
+  startOrchestrator({ quizzesOnly: false });
+});
+
+document.getElementById('btn-quizzes-only').addEventListener('click', () => {
+  startOrchestrator({ quizzesOnly: true });
 });
 
 document.getElementById('btn-stop-full-course').addEventListener('click', () => {
@@ -395,7 +411,7 @@ document.getElementById('btn-solve-quiz').addEventListener('click', async () => 
   } catch (err) {
     showAlert('error', err.message);
   } finally {
-    setLoading('btn-solve-quiz', false, 'Solve Current Quiz with AI');
+    setLoading('btn-solve-quiz', false, 'Complete Current Quiz / Assignment');
   }
 });
 
