@@ -622,6 +622,12 @@ select:focus {
   text-align: center;
 }
 
+.hint-inline {
+  font-size: 10px;
+  font-weight: 400;
+  color: var(--muted);
+}
+
 .footer {
   text-align: center;
   font-size: 10px;

@@ -3,8 +3,15 @@
  * Handles Gemini AI quiz-solving requests, API key checks, and Full-Course Auto Mode orchestration.
  */
 
-const DEFAULT_MODEL = 'gemini-3-flash-preview';
+const DEFAULT_MODEL = 'gemini-2.5-flash';
+const DEFAULT_GROQ_MODEL = 'llama-3.3-70b-versatile';
 const GEMINI_API_BASE = 'https://generativelanguage.googleapis.com/v1beta/models';
+const GROQ_ENDPOINT = 'https://api.groq.com/openai/v1/chat/completions';
+const GEMINI_FALLBACK_MODELS = [
+  'gemini-2.5-flash',
+  'gemini-2.5-flash-lite',
+  'gemini-3-flash-preview',
+];
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 let fullCourseState = {
@@ -133,10 +140,14 @@ async function runFullCourseMode({ tabId, courseInput, autoSubmit = true }) {
     throw new Error('Full Course Mode is already running.');
   }
 
-  const { userApiKey } = await chrome.storage.local.get(['userApiKey']);
-  if (!userApiKey || !userApiKey.trim()) {
+  const cfg = await resolveAIConfig();
+  const hasCreds =
+    (cfg.provider === 'gemini' && cfg.apiKeys?.length > 0) ||
+    (cfg.provider === 'groq' && Boolean(cfg.apiKey)) ||
+    (cfg.provider === 'custom' && Boolean(cfg.endpoint && cfg.model));
+  if (!hasCreds) {
     throw new Error(
-      'Gemini API key is required for Full Course Mode to solve quizzes. Add your key in Settings first.'
+      'AI provider credentials are missing. Configure Gemini, Groq, or Custom AI in Settings first.'
     );
   }
 
@@ -450,9 +461,23 @@ function parseJsonArrayFromModel(rawText) {
   throw new Error('Model returned an invalid JSON array.');
 }
 
-async function callGemini({ prompt, apiKey, model }) {
+function isQuotaError(status, message) {
+  return (
+    status === 429 ||
+    /quota|rate.?limit|resource_exhausted|too many requests/i.test(String(message || ''))
+  );
+}
+
+async function callGemini({ prompt, apiKey, model, maxOutputTokens }) {
   const resolvedModel = (model && model.trim()) || DEFAULT_MODEL;
   const endpoint = `${GEMINI_API_BASE}/${encodeURIComponent(resolvedModel)}:generateContent`;
+
+  const generationConfig = { temperature: 0.1 };
+  if (maxOutputTokens) {
+    generationConfig.maxOutputTokens = maxOutputTokens;
+  } else {
+    generationConfig.responseMimeType = 'application/json';
+  }
 
   const response = await fetch(endpoint, {
     method: 'POST',
@@ -462,10 +487,7 @@ async function callGemini({ prompt, apiKey, model }) {
     },
     body: JSON.stringify({
       contents: [{ parts: [{ text: prompt }] }],
-      generationConfig: {
-        temperature: 0.1,
-        responseMimeType: 'application/json',
-      },
+      generationConfig,
     }),
   });
 
@@ -473,7 +495,10 @@ async function callGemini({ prompt, apiKey, model }) {
 
   if (!response.ok) {
     const msg = data?.error?.message || `Gemini API HTTP ${response.status}`;
-    throw new Error(msg);
+    const err = new Error(msg);
+    err.status = response.status;
+    err.isQuota = isQuotaError(response.status, msg);
+    throw err;
   }
 
   const text = data?.candidates?.[0]?.content?.parts?.[0]?.text;
@@ -481,51 +506,201 @@ async function callGemini({ prompt, apiKey, model }) {
     throw new Error('Gemini API returned an empty response.');
   }
 
-  return text;
+  return { text, modelUsed: resolvedModel };
 }
 
-async function getAIResponse(questionsArray, courseContext, instructionsContext) {
-  const storageData = await chrome.storage.local.get(['userApiKey', 'geminiModel']);
-  const apiKey = storageData.userApiKey?.trim();
-  const model = storageData.geminiModel?.trim() || DEFAULT_MODEL;
-
-  if (!apiKey) {
-    throw new Error('Gemini API key is missing. Add it in the Settings tab first.');
+async function callGeminiWithFallback({ prompt, apiKeys, primaryModel, autoFallback = true, maxOutputTokens }) {
+  const modelQueue = [primaryModel];
+  if (autoFallback) {
+    for (const m of GEMINI_FALLBACK_MODELS) {
+      if (!modelQueue.includes(m)) modelQueue.push(m);
+    }
   }
 
-  const prompt = buildQuizPrompt(questionsArray, courseContext, instructionsContext);
-  const rawText = await callGemini({ prompt, apiKey, model });
-  return parseJsonArrayFromModel(rawText);
+  let lastError = null;
+  for (const apiKey of apiKeys) {
+    for (const model of modelQueue) {
+      try {
+        return await callGemini({ prompt, apiKey, model, maxOutputTokens });
+      } catch (err) {
+        lastError = err;
+        if (!err.isQuota && err.status !== 404) {
+          throw err;
+        }
+      }
+    }
+  }
+
+  throw lastError || new Error('All Gemini models/keys failed.');
 }
 
-async function testApiConnection(providedKey, providedModel) {
-  const storageData = await chrome.storage.local.get(['userApiKey', 'geminiModel']);
-  const apiKey = (providedKey ?? storageData.userApiKey ?? '').trim();
-  const model = (providedModel ?? storageData.geminiModel ?? DEFAULT_MODEL).trim() || DEFAULT_MODEL;
+async function callOpenAICompatible({ endpoint, apiKey, model, prompt, maxTokens }) {
+  const headers = { 'Content-Type': 'application/json' };
+  if (apiKey) headers.Authorization = `Bearer ${apiKey}`;
 
-  if (!apiKey) {
-    throw new Error('Please enter a Gemini API key first.');
-  }
+  const body = {
+    model,
+    temperature: 0.1,
+    messages: [{ role: 'user', content: prompt }],
+  };
+  if (maxTokens) body.max_tokens = maxTokens;
 
-  const endpoint = `${GEMINI_API_BASE}/${encodeURIComponent(model)}:generateContent`;
   const response = await fetch(endpoint, {
     method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      'x-goog-api-key': apiKey,
-    },
-    body: JSON.stringify({
-      contents: [{ parts: [{ text: 'Reply with OK' }] }],
-      generationConfig: { maxOutputTokens: 8, temperature: 0 },
-    }),
+    headers,
+    body: JSON.stringify(body),
   });
 
   const data = await response.json().catch(() => ({}));
   if (!response.ok) {
-    throw new Error(data?.error?.message || `HTTP ${response.status}`);
+    const msg = data?.error?.message || `AI API HTTP ${response.status}`;
+    throw new Error(msg);
   }
 
-  return { ok: true, model };
+  const text = data?.choices?.[0]?.message?.content;
+  if (!text) {
+    throw new Error('AI API returned an empty response.');
+  }
+
+  return { text, modelUsed: model };
+}
+
+function parseKeyList(raw) {
+  return String(raw || '')
+    .split(/[\n,]+/)
+    .map((k) => k.trim())
+    .filter(Boolean);
+}
+
+async function resolveAIConfig(overrides = {}) {
+  const stored = await chrome.storage.local.get([
+    'aiProvider',
+    'userApiKey',
+    'geminiModel',
+    'autoFallbackGemini',
+    'groqApiKey',
+    'groqModel',
+    'customEndpoint',
+    'customApiKey',
+    'customModel',
+  ]);
+
+  const provider = overrides.provider || stored.aiProvider || 'gemini';
+  const autoFallback =
+    overrides.autoFallback !== undefined
+      ? Boolean(overrides.autoFallback)
+      : stored.autoFallbackGemini !== false;
+
+  if (provider === 'groq') {
+    return {
+      provider: 'groq',
+      apiKey: (overrides.apiKey ?? stored.groqApiKey ?? '').trim(),
+      model: (overrides.model ?? stored.groqModel ?? DEFAULT_GROQ_MODEL).trim() || DEFAULT_GROQ_MODEL,
+      endpoint: GROQ_ENDPOINT,
+    };
+  }
+
+  if (provider === 'custom') {
+    return {
+      provider: 'custom',
+      apiKey: (overrides.apiKey ?? stored.customApiKey ?? '').trim(),
+      model: (overrides.model ?? stored.customModel ?? '').trim(),
+      endpoint: (overrides.endpoint ?? stored.customEndpoint ?? '').trim(),
+    };
+  }
+
+  return {
+    provider: 'gemini',
+    apiKeys: parseKeyList(overrides.apiKey ?? stored.userApiKey),
+    model: (overrides.model ?? stored.geminiModel ?? DEFAULT_MODEL).trim() || DEFAULT_MODEL,
+    autoFallback,
+  };
+}
+
+async function getAIResponse(questionsArray, courseContext, instructionsContext) {
+  const cfg = await resolveAIConfig();
+  const prompt = buildQuizPrompt(questionsArray, courseContext, instructionsContext);
+
+  if (cfg.provider === 'groq') {
+    if (!cfg.apiKey) {
+      throw new Error('Groq API key is missing. Add it in Settings or switch provider.');
+    }
+    const { text } = await callOpenAICompatible({
+      endpoint: cfg.endpoint,
+      apiKey: cfg.apiKey,
+      model: cfg.model,
+      prompt,
+    });
+    return parseJsonArrayFromModel(text);
+  }
+
+  if (cfg.provider === 'custom') {
+    if (!cfg.endpoint || !cfg.model) {
+      throw new Error('Custom AI endpoint and model are required in Settings.');
+    }
+    const { text } = await callOpenAICompatible({
+      endpoint: cfg.endpoint,
+      apiKey: cfg.apiKey,
+      model: cfg.model,
+      prompt,
+    });
+    return parseJsonArrayFromModel(text);
+  }
+
+  if (!cfg.apiKeys || cfg.apiKeys.length === 0) {
+    throw new Error('Gemini API key is missing. Add it in the Settings tab first.');
+  }
+
+  const { text } = await callGeminiWithFallback({
+    prompt,
+    apiKeys: cfg.apiKeys,
+    primaryModel: cfg.model,
+    autoFallback: cfg.autoFallback,
+  });
+  return parseJsonArrayFromModel(text);
+}
+
+async function testApiConnection(overrides = {}) {
+  const cfg = await resolveAIConfig(overrides);
+
+  if (cfg.provider === 'groq') {
+    if (!cfg.apiKey) throw new Error('Please enter a Groq API key first.');
+    const { modelUsed } = await callOpenAICompatible({
+      endpoint: cfg.endpoint,
+      apiKey: cfg.apiKey,
+      model: cfg.model,
+      prompt: 'Reply with OK',
+      maxTokens: 8,
+    });
+    return { ok: true, model: `Groq (${modelUsed})` };
+  }
+
+  if (cfg.provider === 'custom') {
+    if (!cfg.endpoint || !cfg.model) {
+      throw new Error('Enter both custom endpoint URL and model name first.');
+    }
+    const { modelUsed } = await callOpenAICompatible({
+      endpoint: cfg.endpoint,
+      apiKey: cfg.apiKey,
+      model: cfg.model,
+      prompt: 'Reply with OK',
+      maxTokens: 8,
+    });
+    return { ok: true, model: `Custom (${modelUsed})` };
+  }
+
+  if (!cfg.apiKeys || cfg.apiKeys.length === 0) {
+    throw new Error('Please enter a Gemini API key first.');
+  }
+
+  const { modelUsed } = await callGeminiWithFallback({
+    prompt: 'Reply with OK',
+    apiKeys: cfg.apiKeys,
+    primaryModel: cfg.model,
+    autoFallback: cfg.autoFallback,
+    maxOutputTokens: 8,
+  });
+  return { ok: true, model: `Gemini (${modelUsed})` };
 }
 
 chrome.runtime.onMessage.addListener((request, _sender, sendResponse) => {
@@ -541,7 +716,13 @@ chrome.runtime.onMessage.addListener((request, _sender, sendResponse) => {
   }
 
   if (request.action === 'testGeminiKey') {
-    testApiConnection(request.apiKey, request.model)
+    testApiConnection({
+      provider: request.provider,
+      apiKey: request.apiKey,
+      model: request.model,
+      endpoint: request.endpoint,
+      autoFallback: request.autoFallback,
+    })
       .then((res) => sendResponse(res))
       .catch((error) => sendResponse({ ok: false, error: error.message || 'Connection test failed.' }));
     return true;
@@ -552,21 +733,28 @@ chrome.runtime.onMessage.addListener((request, _sender, sendResponse) => {
       sendResponse({ success: false, error: 'Full Course Mode is already running.' });
       return false;
     }
-    chrome.storage.local.get(['userApiKey'], (data) => {
-      if (!data.userApiKey || !data.userApiKey.trim()) {
-        sendResponse({
-          success: false,
-          error: 'Gemini API key is missing. Add it in the Settings tab before starting Full Course Mode.',
+    resolveAIConfig()
+      .then((cfg) => {
+        const hasCreds =
+          (cfg.provider === 'gemini' && cfg.apiKeys?.length > 0) ||
+          (cfg.provider === 'groq' && Boolean(cfg.apiKey)) ||
+          (cfg.provider === 'custom' && Boolean(cfg.endpoint && cfg.model));
+
+        if (!hasCreds) {
+          sendResponse({
+            success: false,
+            error: 'AI provider credentials are missing. Configure Gemini, Groq, or Custom AI in Settings first.',
+          });
+          return;
+        }
+        runFullCourseMode({
+          tabId: request.tabId,
+          courseInput: request.courseInput,
+          autoSubmit: request.autoSubmit !== false,
         });
-        return;
-      }
-      runFullCourseMode({
-        tabId: request.tabId,
-        courseInput: request.courseInput,
-        autoSubmit: request.autoSubmit !== false,
-      });
-      sendResponse({ success: true });
-    });
+        sendResponse({ success: true });
+      })
+      .catch((err) => sendResponse({ success: false, error: err.message }));
     return true;
   }
 

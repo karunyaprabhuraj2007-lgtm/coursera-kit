@@ -200,22 +200,68 @@
     <section id="panel-settings" class="tab-panel">
       <div class="card stack">
         <div class="field">
-          <label for="input-api-key">Gemini API Key</label>
-          <div class="input-row">
-            <input type="password" id="input-api-key" placeholder="Paste your Gemini API key" autocomplete="off" />
-            <button id="btn-toggle-key" class="btn btn-outline btn-compact" type="button">Show</button>
+          <label for="select-provider">AI Provider</label>
+          <select id="select-provider">
+            <option value="gemini">Google Gemini (Auto-Fallback)</option>
+            <option value="groq">Groq (Fast Free Tier)</option>
+            <option value="custom">OpenRouter / Custom OpenAI-Compatible</option>
+          </select>
+        </div>
+
+        <!-- Gemini Settings -->
+        <div id="settings-gemini" class="stack">
+          <div class="field">
+            <label for="input-api-key">Gemini API Key(s) <span class="hint-inline">(comma-separated optional)</span></label>
+            <div class="input-row">
+              <input type="password" id="input-api-key" placeholder="Paste Gemini API key (or key1, key2)" autocomplete="off" />
+              <button id="btn-toggle-key" class="btn btn-outline btn-compact" type="button">Show</button>
+            </div>
+          </div>
+
+          <div class="field">
+            <label for="select-model">Primary Gemini Model</label>
+            <select id="select-model">
+              <option value="gemini-2.5-flash">gemini-2.5-flash (Recommended)</option>
+              <option value="gemini-2.5-flash-lite">gemini-2.5-flash-lite (High Quota)</option>
+              <option value="gemini-3-flash-preview">gemini-3-flash-preview (20/day free)</option>
+              <option value="gemini-2.5-pro">gemini-2.5-pro</option>
+              <option value="custom">Custom model ID...</option>
+            </select>
+            <input type="text" id="input-custom-model" class="hidden" placeholder="Enter custom Gemini model ID" autocomplete="off" />
+          </div>
+
+          <label class="checkbox-row" for="chk-auto-fallback">
+            <input type="checkbox" id="chk-auto-fallback" checked />
+            <span>Auto-switch Gemini model/key on quota (429)</span>
+          </label>
+        </div>
+
+        <!-- Groq Settings -->
+        <div id="settings-groq" class="stack hidden">
+          <div class="field">
+            <label for="input-groq-key">Groq API Key</label>
+            <input type="password" id="input-groq-key" placeholder="gsk_..." autocomplete="off" />
+          </div>
+          <div class="field">
+            <label for="input-groq-model">Groq Model</label>
+            <input type="text" id="input-groq-model" value="llama-3.3-70b-versatile" placeholder="llama-3.3-70b-versatile" autocomplete="off" />
           </div>
         </div>
 
-        <div class="field">
-          <label for="select-model">Gemini Model</label>
-          <select id="select-model">
-            <option value="gemini-3-flash-preview">gemini-3-flash-preview (Default)</option>
-            <option value="gemini-2.5-flash">gemini-2.5-flash</option>
-            <option value="gemini-2.5-pro">gemini-2.5-pro</option>
-            <option value="custom">Custom model ID...</option>
-          </select>
-          <input type="text" id="input-custom-model" class="hidden" placeholder="Enter custom Gemini model ID" autocomplete="off" />
+        <!-- Custom OpenAI-Compatible Settings -->
+        <div id="settings-custom" class="stack hidden">
+          <div class="field">
+            <label for="input-custom-endpoint">Chat Completions Endpoint URL</label>
+            <input type="text" id="input-custom-endpoint" placeholder="https://openrouter.ai/api/v1/chat/completions" autocomplete="off" />
+          </div>
+          <div class="field">
+            <label for="input-custom-api-key">API Key (optional for localhost)</label>
+            <input type="password" id="input-custom-api-key" placeholder="sk-..." autocomplete="off" />
+          </div>
+          <div class="field">
+            <label for="input-custom-provider-model">Model ID</label>
+            <input type="text" id="input-custom-provider-model" placeholder="meta-llama/llama-3.3-70b-instruct:free" autocomplete="off" />
+          </div>
         </div>
 
         <div class="btn-row">
@@ -228,13 +274,16 @@
 
         <div class="settings-footer">
           <span id="settings-status" class="settings-status"></span>
-          <a href="https://ai.google.dev/aistudio" target="_blank" rel="noopener noreferrer" class="link">Get Free API Key &rarr;</a>
+          <div style="display:flex; gap:10px;">
+            <a href="https://aistudio.google.com/apikey" target="_blank" rel="noopener noreferrer" class="link">Gemini Key</a>
+            <a href="https://console.groq.com/keys" target="_blank" rel="noopener noreferrer" class="link">Groq Key</a>
+          </div>
         </div>
       </div>
     </section>
 
     <footer class="footer">
-      Coursera Full Kit v1.1 &middot; Local session &amp; user-provided Gemini key only
+      Coursera Full Kit v1.3 &middot; Local session &amp; user-provided AI key only
     </footer>
   </div>
 

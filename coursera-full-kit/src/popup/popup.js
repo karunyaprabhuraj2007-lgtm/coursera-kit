@@ -14,8 +14,9 @@ const TYPE_LABELS = {
 };
 
 const PRESET_MODELS = new Set([
-  'gemini-3-flash-preview',
   'gemini-2.5-flash',
+  'gemini-2.5-flash-lite',
+  'gemini-3-flash-preview',
   'gemini-2.5-pro',
 ]);
 
@@ -506,36 +507,85 @@ document.getElementById('btn-load-syllabus').addEventListener('click', async () 
 
 // ===== SETTINGS =====
 
+function toggleProviderPanels(provider) {
+  document.getElementById('settings-gemini').classList.toggle('hidden', provider !== 'gemini');
+  document.getElementById('settings-groq').classList.toggle('hidden', provider !== 'groq');
+  document.getElementById('settings-custom').classList.toggle('hidden', provider !== 'custom');
+}
+
 function getSelectedModel() {
   const select = document.getElementById('select-model');
   if (select.value === 'custom') {
-    return document.getElementById('input-custom-model').value.trim() || 'gemini-3-flash-preview';
+    return document.getElementById('input-custom-model').value.trim() || 'gemini-2.5-flash';
   }
   return select.value;
 }
 
-function loadSettings() {
-  chrome.storage.local.get(['userApiKey', 'geminiModel'], (data) => {
-    if (data.userApiKey) {
-      document.getElementById('input-api-key').value = data.userApiKey;
-    }
-
-    const model = (data.geminiModel || 'gemini-3-flash-preview').trim();
-    const select = document.getElementById('select-model');
-    const customInput = document.getElementById('input-custom-model');
-
-    if (PRESET_MODELS.has(model)) {
-      select.value = model;
-      customInput.classList.add('hidden');
-    } else {
-      select.value = 'custom';
-      customInput.value = model;
-      customInput.classList.remove('hidden');
-    }
-
-    document.getElementById('lbl-active-model').textContent = model;
-  });
+function updateActiveModelLabel({ provider, geminiModel, groqModel, customModel }) {
+  const label =
+    provider === 'groq'
+      ? `Groq: ${groqModel || 'llama-3.3-70b-versatile'}`
+      : provider === 'custom'
+      ? `Custom: ${customModel || '--'}`
+      : geminiModel || 'gemini-2.5-flash';
+  document.getElementById('lbl-active-model').textContent = label;
 }
+
+function loadSettings() {
+  chrome.storage.local.get(
+    [
+      'aiProvider',
+      'userApiKey',
+      'geminiModel',
+      'autoFallbackGemini',
+      'groqApiKey',
+      'groqModel',
+      'customEndpoint',
+      'customApiKey',
+      'customModel',
+    ],
+    (data) => {
+      const provider = data.aiProvider || 'gemini';
+      document.getElementById('select-provider').value = provider;
+      toggleProviderPanels(provider);
+
+      if (data.userApiKey) {
+        document.getElementById('input-api-key').value = data.userApiKey;
+      }
+
+      const model = (data.geminiModel || 'gemini-2.5-flash').trim();
+      const select = document.getElementById('select-model');
+      const customInput = document.getElementById('input-custom-model');
+
+      if (PRESET_MODELS.has(model)) {
+        select.value = model;
+        customInput.classList.add('hidden');
+      } else {
+        select.value = 'custom';
+        customInput.value = model;
+        customInput.classList.remove('hidden');
+      }
+
+      document.getElementById('chk-auto-fallback').checked = data.autoFallbackGemini !== false;
+      if (data.groqApiKey) document.getElementById('input-groq-key').value = data.groqApiKey;
+      if (data.groqModel) document.getElementById('input-groq-model').value = data.groqModel;
+      if (data.customEndpoint) document.getElementById('input-custom-endpoint').value = data.customEndpoint;
+      if (data.customApiKey) document.getElementById('input-custom-api-key').value = data.customApiKey;
+      if (data.customModel) document.getElementById('input-custom-provider-model').value = data.customModel;
+
+      updateActiveModelLabel({
+        provider,
+        geminiModel: model,
+        groqModel: data.groqModel,
+        customModel: data.customModel,
+      });
+    }
+  );
+}
+
+document.getElementById('select-provider').addEventListener('change', (e) => {
+  toggleProviderPanels(e.target.value);
+});
 
 document.getElementById('select-model').addEventListener('change', (e) => {
   const customInput = document.getElementById('input-custom-model');
@@ -550,31 +600,76 @@ document.getElementById('btn-toggle-key').addEventListener('click', (e) => {
 });
 
 document.getElementById('btn-save-settings').addEventListener('click', () => {
+  const aiProvider = document.getElementById('select-provider').value;
   const userApiKey = document.getElementById('input-api-key').value.trim();
   const geminiModel = getSelectedModel();
+  const autoFallbackGemini = document.getElementById('chk-auto-fallback').checked;
+  const groqApiKey = document.getElementById('input-groq-key').value.trim();
+  const groqModel = document.getElementById('input-groq-model').value.trim() || 'llama-3.3-70b-versatile';
+  const customEndpoint = document.getElementById('input-custom-endpoint').value.trim();
+  const customApiKey = document.getElementById('input-custom-api-key').value.trim();
+  const customModel = document.getElementById('input-custom-provider-model').value.trim();
 
-  chrome.storage.local.set({ userApiKey, geminiModel }, () => {
-    document.getElementById('lbl-active-model').textContent = geminiModel;
-    const status = document.getElementById('settings-status');
-    status.textContent = 'Saved!';
-    setTimeout(() => {
-      status.textContent = '';
-    }, 2000);
-  });
+  chrome.storage.local.set(
+    {
+      aiProvider,
+      userApiKey,
+      geminiModel,
+      autoFallbackGemini,
+      groqApiKey,
+      groqModel,
+      customEndpoint,
+      customApiKey,
+      customModel,
+    },
+    () => {
+      updateActiveModelLabel({ provider: aiProvider, geminiModel, groqModel, customModel });
+      const status = document.getElementById('settings-status');
+      status.textContent = 'Saved!';
+      setTimeout(() => {
+        status.textContent = '';
+      }, 2000);
+    }
+  );
 });
 
 document.getElementById('btn-test-key').addEventListener('click', () => {
   hideAlert();
   setLoading('btn-test-key', true, 'Testing...');
-  const apiKey = document.getElementById('input-api-key').value.trim();
-  const model = getSelectedModel();
+  const provider = document.getElementById('select-provider').value;
 
-  chrome.runtime.sendMessage({ action: 'testGeminiKey', apiKey, model }, (res) => {
+  let payload;
+  if (provider === 'groq') {
+    payload = {
+      action: 'testGeminiKey',
+      provider,
+      apiKey: document.getElementById('input-groq-key').value.trim(),
+      model: document.getElementById('input-groq-model').value.trim() || 'llama-3.3-70b-versatile',
+    };
+  } else if (provider === 'custom') {
+    payload = {
+      action: 'testGeminiKey',
+      provider,
+      endpoint: document.getElementById('input-custom-endpoint').value.trim(),
+      apiKey: document.getElementById('input-custom-api-key').value.trim(),
+      model: document.getElementById('input-custom-provider-model').value.trim(),
+    };
+  } else {
+    payload = {
+      action: 'testGeminiKey',
+      provider: 'gemini',
+      apiKey: document.getElementById('input-api-key').value.trim(),
+      model: getSelectedModel(),
+      autoFallback: document.getElementById('chk-auto-fallback').checked,
+    };
+  }
+
+  chrome.runtime.sendMessage(payload, (res) => {
     setLoading('btn-test-key', false, 'Test Key');
     if (res?.ok) {
-      showAlert('success', `Connected to Gemini (${res.model}) successfully!`);
+      showAlert('success', `Connected to ${res.model} successfully!`);
     } else {
-      showAlert('error', res?.error || 'Gemini connection test failed.');
+      showAlert('error', res?.error || 'Connection test failed.');
     }
   });
 });
