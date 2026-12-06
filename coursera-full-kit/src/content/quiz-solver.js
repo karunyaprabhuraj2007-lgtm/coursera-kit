@@ -464,41 +464,75 @@
   }
 
   function checkHonorCodeBoxes() {
-    const checkboxes = Array.from(document.querySelectorAll('input[type="checkbox"]'));
     let checkedAny = false;
 
-    for (const cb of checkboxes) {
+    const inputs = Array.from(document.querySelectorAll('input[type="checkbox"]'));
+    for (const cb of inputs) {
       if (cb.closest('.rc-Option')) continue;
       if (cb.checked) continue;
 
       const labelText = normalizeText(
-        cb.closest('label')?.innerText || cb.parentElement?.innerText || cb.getAttribute('aria-label')
+        cb.closest('label')?.innerText ||
+          cb.parentElement?.innerText ||
+          cb.parentElement?.parentElement?.innerText ||
+          cb.getAttribute('aria-label')
       );
       if (
-        /honor|agree|understand|own work|acknowledge|terms|attest/.test(labelText) ||
+        /honor|agree|understand|own work|acknowledge|terms|attest|academic|integrity/.test(
+          labelText
+        ) ||
         cb.closest('[data-testid*="honor"], [data-testid*="agreement"]')
       ) {
+        cb.scrollIntoView({ block: 'center' });
         cb.click();
         checkedAny = true;
       }
     }
+
+    const roleBoxes = Array.from(document.querySelectorAll('[role="checkbox"]'));
+    for (const rb of roleBoxes) {
+      if (rb.closest('.rc-Option')) continue;
+      if (rb.getAttribute('aria-checked') === 'true') continue;
+      const labelText = normalizeText(
+        rb.innerText || rb.closest('label')?.innerText || rb.parentElement?.innerText
+      );
+      if (/honor|agree|understand|own work|acknowledge|terms|attest/.test(labelText)) {
+        rb.scrollIntoView({ block: 'center' });
+        rb.click();
+        checkedAny = true;
+      }
+    }
+
     return checkedAny;
   }
 
   function findSubmitButton(scope = document, { allowPreview = false } = {}) {
-    const testIdMatch = scope.querySelector(
-      '[data-testid="submit-button"], [data-testid="assignment-submit-button"], button[type="submit"]'
+    const testIdMatches = Array.from(
+      scope.querySelectorAll(
+        '[data-testid*="submit" i], button[type="submit"], input[type="submit"]'
+      )
     );
-    if (isVisible(testIdMatch)) return testIdMatch;
+    const validTestId = testIdMatches.find((el) => {
+      if (!isVisible(el)) return false;
+      if (el.closest('header, nav, [role="search"]')) return false;
+      const txt = normalizeText(el.innerText || el.value || el.getAttribute('aria-label'));
+      return !/search|filter|cancel|close/.test(txt);
+    });
+    if (validTestId) return validTestId;
 
-    const buttons = Array.from(scope.querySelectorAll('button'));
+    const buttons = Array.from(
+      scope.querySelectorAll('button, input[type="submit"], a[role="button"]')
+    );
     const submitPatterns = [
-      /^submit$/i,
-      /^submit\s*(assignment|quiz|exam|answers|work|for\s*review)$/i,
+      /^submit\b/i,
+      /\bsubmit\s*(assignment|quiz|exam|answers|work|for\s*grading|for\s*review|attempt)?$/i,
+      /^save\s*(&|and)\s*submit/i,
       /^turn\s*in/i,
-      /^review\s*and\s*submit$/i,
-      /^yes,\s*submit$/i,
+      /^review\s*and\s*submit/i,
+      /^yes,\s*submit/i,
       /^confirm(\s*submit)?$/i,
+      /^finish(\s*(attempt|quiz|assignment))?$/i,
+      /^mark\s*(as\s*)?complete(d)?$/i,
     ];
     if (allowPreview) {
       submitPatterns.push(/^preview$/i);
@@ -507,7 +541,10 @@
     return (
       buttons.find((btn) => {
         if (!isVisible(btn)) return false;
-        const txt = normalizeText(btn.innerText);
+        if (btn.closest('header, nav, [role="search"], #cfk-nokey-overlay')) return false;
+        const txt = normalizeText(
+          btn.innerText || btn.value || btn.getAttribute('aria-label')
+        );
         return submitPatterns.some((re) => re.test(txt));
       }) || null
     );
@@ -781,23 +818,34 @@
   }
 
   async function submitQuizAttempt() {
-    checkHonorCodeBoxes();
-    await sleep(300);
+    let submitBtn = null;
+    const deadline = Date.now() + 3500;
 
-    let submitBtn = findSubmitButton(getMainScope(), { allowPreview: true });
+    while (Date.now() < deadline) {
+      checkHonorCodeBoxes();
+      await sleep(300);
+
+      submitBtn =
+        findSubmitButton(getMainScope(), { allowPreview: true }) ||
+        findSubmitButton(document, { allowPreview: true });
+      if (submitBtn) break;
+    }
+
     if (!submitBtn) {
       return { submitted: false, reason: 'Submit button not found on page.' };
     }
 
+    submitBtn.scrollIntoView({ block: 'center' });
     const wasPreview = /^preview$/i.test(normalizeText(submitBtn.innerText));
     submitBtn.click();
     await sleep(900);
 
     if (wasPreview) {
       checkHonorCodeBoxes();
-      await sleep(250);
+      await sleep(300);
       const nextSubmit = findSubmitButton(document);
       if (nextSubmit) {
+        nextSubmit.scrollIntoView({ block: 'center' });
         nextSubmit.click();
         await sleep(900);
       }
@@ -806,9 +854,9 @@
     const dialog = document.querySelector('[role="dialog"]');
     if (dialog) {
       checkHonorCodeBoxes();
-      await sleep(250);
-      const confirmBtn = findSubmitButton(dialog);
-      if (confirmBtn) {
+      await sleep(300);
+      const confirmBtn = findSubmitButton(dialog) || findSubmitButton(document);
+      if (confirmBtn && confirmBtn !== submitBtn) {
         confirmBtn.click();
         await sleep(1800);
       }
