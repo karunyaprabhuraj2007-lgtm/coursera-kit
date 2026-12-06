@@ -100,30 +100,52 @@
       : 'Practical assignment response';
   }
 
+  function clickElement(el) {
+    if (!el) return;
+    el.scrollIntoView({ block: 'center', behavior: 'instant' });
+    for (const type of ['pointerdown', 'mousedown', 'pointerup', 'mouseup']) {
+      try {
+        el.dispatchEvent(new MouseEvent(type, { bubbles: true, cancelable: true, view: window }));
+      } catch (_) {}
+    }
+    el.click();
+  }
+
   function findStrictQuestionEntries() {
     const scope = getMainScope() || document;
 
-    // Tier 1: Standard Coursera question containers (search full document like reference solver)
+    // Tier 1: Standard Coursera question containers (must contain an option, prompt, or non-helper input)
     const primaryBlocks = Array.from(
       document.querySelectorAll(
         '.css-1erl2aq, .css-12u8wr5, [data-testid^="part-Submission_"]'
       )
-    );
+    ).filter((block) => {
+      if (isIgnoredHelperInput(block)) return false;
+      const hasQuizContent = Boolean(
+        block.querySelector(
+          '.rc-Option, [id^="prompt-"], [role="radiogroup"], [data-slate-editor="true"]'
+        )
+      );
+      if (hasQuizContent) return true;
+      // Only treat CSS-class block without prompt/options if it explicitly has part-Submission_
+      return Boolean(block.matches('[data-testid^="part-Submission_"]'));
+    });
     if (primaryBlocks.length > 0) {
       return primaryBlocks.map((block) => ({ block, directField: null }));
     }
 
-    // Tier 2: Structural prompt/radiogroup containers
+    // Tier 2: Structural prompt/radiogroup containers (exclude sidebar/nav/coach)
     const seen = new Set();
     const tier2 = [];
     const anchors = scope.querySelectorAll('[id^="prompt-"], [role="radiogroup"]');
     for (const anchor of anchors) {
+      if (isIgnoredHelperInput(anchor)) continue;
       const container =
         anchor.closest('[data-testid^="part-"]') ||
         anchor.closest('[role="group"]') ||
         anchor.closest('fieldset') ||
         anchor.parentElement?.parentElement;
-      if (container && !seen.has(container)) {
+      if (container && !seen.has(container) && !isIgnoredHelperInput(container)) {
         seen.add(container);
         tier2.push({ block: container, directField: null });
       }
@@ -132,16 +154,17 @@
   }
 
   function isIgnoredHelperInput(el) {
+    if (!el) return true;
     if (
       el.closest(
-        'header, nav, aside, [role="search"], [role="banner"], [role="complementary"], #cfk-nokey-overlay'
+        'header, nav, aside, [role="search"], [role="banner"], [role="complementary"], [role="navigation"], #cfk-nokey-overlay'
       )
     ) {
       return true;
     }
     if (
       el.closest(
-        '[data-testid*="coach" i], [class*="coach" i], [data-testid*="goal" i], [data-testid*="feedback" i], [data-testid*="chat" i]'
+        '[data-testid*="coach" i], [class*="coach" i], [data-testid*="goal" i], [data-testid*="feedback" i], [data-testid*="chat" i], [data-testid*="sidebar" i]'
       )
     ) {
       return true;
@@ -165,18 +188,15 @@
 
     if (!allowTier3) return [];
 
-    // Do not fall back to generic form scraping while still on a Start/Cover screen
+    // Never fall back to generic form scraping while still on a Start/Cover/Lab screen
     if (findStartButton() || findMarkCompleteButton()) return [];
 
     const scope = getMainScope();
     if (!scope) return [];
 
-    // Only use Tier 3 if a submission form or submit/preview button is actually present
+    // Only use Tier 3 when an actual Submit / Preview button is visible on the page
     const hasSubmitControl = Boolean(findSubmitButton(document, { allowPreview: true }));
-    const isSubmissionRoute = /\/(assignment-submission|peer|attempt)\b/i.test(
-      window.location.pathname
-    );
-    if (!hasSubmitControl && !isSubmissionRoute) return [];
+    if (!hasSubmitControl) return [];
 
     // Tier 3: Practical assignment / peer submission form fallback
     const rawFields = Array.from(
@@ -414,15 +434,15 @@
   }
 
   function findStartButton() {
-    const scope = getMainScope();
-    if (!scope) return null;
+    const scope = getMainScope() || document;
 
-    const testIdBtn = scope.querySelector(
+    const testIdBtn = document.querySelector(
       '[data-testid="start-attempt-button"], [data-testid="resume-attempt-button"], [data-testid="retry-attempt-button"], [data-testid="create-submission-button"]'
     );
     if (isVisible(testIdBtn)) return testIdBtn;
 
-    const candidates = Array.from(scope.querySelectorAll('button, a[role="button"]'));
+    // Include <a> links too: Coursera renders many "Start assignment" CTAs as styled <a> links without role="button"
+    const candidates = Array.from(scope.querySelectorAll('button, a, [role="button"]'));
     const startPatterns = [
       /^start(\s*(the|this|practice|graded)?\s*(assignment|quiz|exam|assessment|practice|test))?/i,
       /^resume(\s*(the|this|practice|graded)?\s*(assignment|quiz|exam|submission|assessment))?/i,
@@ -440,24 +460,31 @@
     return (
       candidates.find((btn) => {
         if (!isVisible(btn)) return false;
-        const txt = normalizeText(btn.innerText);
+        if (
+          btn.closest(
+            'header, nav, aside, [role="navigation"], [role="search"], #cfk-nokey-overlay'
+          )
+        ) {
+          return false;
+        }
+        const txt = normalizeText(btn.innerText || btn.getAttribute('aria-label'));
+        if (!txt || txt.length > 48) return false;
         return startPatterns.some((re) => re.test(txt));
       }) || null
     );
   }
 
   function findMarkCompleteButton() {
-    const scope = getMainScope();
-    if (!scope) return null;
-
-    const testIdBtn = scope.querySelector(
-      '[data-testid="mark-complete-button"], [data-testid*="mark-complete"]'
-    );
-    if (isVisible(testIdBtn)) return testIdBtn;
-
-    const buttons = Array.from(scope.querySelectorAll('button, a[role="button"]'));
+    const buttons = Array.from(document.querySelectorAll('button, a, [role="button"]'));
     const matchBtn = buttons.find((btn) => {
       if (!isVisible(btn)) return false;
+      if (
+        btn.closest(
+          'header, nav, aside, [role="navigation"], [role="search"], #cfk-nokey-overlay'
+        )
+      ) {
+        return false;
+      }
       const txt = normalizeText(btn.innerText || btn.getAttribute('aria-label'));
       return (
         /^mark\s*(as\s*)?complete(d)?$/i.test(txt) ||
@@ -467,10 +494,11 @@
     });
     if (matchBtn) return matchBtn;
 
-    const checkboxes = Array.from(scope.querySelectorAll('input[type="checkbox"]'));
+    const checkboxes = Array.from(document.querySelectorAll('input[type="checkbox"]'));
     return (
       checkboxes.find((cb) => {
         if (cb.checked || cb.closest('.rc-Option')) return false;
+        if (cb.closest('header, nav, aside, [role="navigation"]')) return false;
         const txt = normalizeText(
           cb.closest('label')?.innerText || cb.parentElement?.innerText || cb.getAttribute('aria-label')
         );
@@ -938,10 +966,17 @@
       if (ready.state === 'cover' && ready.startBtn) {
         root.banner?.show('Opening assessment attempt...', 'info');
         checkHonorCodeBoxes();
-        ready.startBtn.click();
-        await sleep(1400);
+        const prevHref = window.location.href;
+        const targetHref =
+          ready.startBtn.tagName === 'A' && ready.startBtn.href ? ready.startBtn.href : null;
+        clickElement(ready.startBtn);
+        await sleep(1600);
+        if (targetHref && window.location.href === prevHref && !findStrictQuestionEntries().length) {
+          window.location.assign(targetHref);
+          await sleep(1800);
+        }
         await ensureSubmissionTabOpen();
-        await waitForQuestionsOrCover(9000);
+        await waitForQuestionsOrCover(10000);
       }
     }
 
@@ -1030,10 +1065,17 @@
     if (ready.state === 'cover' && ready.startBtn) {
       root.banner?.show('Full Course Mode: Opening assessment attempt...', 'info');
       checkHonorCodeBoxes();
-      ready.startBtn.click();
-      await sleep(1200);
+      const prevHref = window.location.href;
+      const targetHref =
+        ready.startBtn.tagName === 'A' && ready.startBtn.href ? ready.startBtn.href : null;
+      clickElement(ready.startBtn);
+      await sleep(1600);
+      if (targetHref && window.location.href === prevHref && !findStrictQuestionEntries().length) {
+        window.location.assign(targetHref);
+        await sleep(1800);
+      }
       await ensureSubmissionTabOpen();
-      ready = await waitForQuestionsOrCover(10000);
+      ready = await waitForQuestionsOrCover(12000);
     }
 
     if (ready.state === 'mark_complete' && ready.btn) {
