@@ -226,11 +226,17 @@ function updateFullCourseUI(state) {
 // ===== TAB & CONTEXT LOADING =====
 
 async function getActiveCourseraTab() {
-  const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
-  if (!tab?.url || !/^https:\/\/([^/]+\.)?coursera\.org\/learn\//.test(tab.url)) {
-    return null;
+  const [activeTab] = await chrome.tabs.query({ active: true, currentWindow: true });
+  if (activeTab?.url && /^https:\/\/([^/]+\.)?coursera\.org\/learn\//.test(activeTab.url)) {
+    return activeTab;
   }
-  return tab;
+  const tabs = await chrome.tabs.query({ currentWindow: true });
+  const courseTabs = tabs.filter(
+    (t) => t.url && /^https:\/\/([^/]+\.)?coursera\.org\/learn\//.test(t.url)
+  );
+  if (courseTabs.length === 0) return null;
+  courseTabs.sort((a, b) => (b.lastAccessed || 0) - (a.lastAccessed || 0));
+  return courseTabs[0];
 }
 
 async function sendToActiveTab(payload) {
@@ -617,7 +623,7 @@ function updateKeyCountBadges() {
 
 function refreshPoolStatus() {
   chrome.runtime.sendMessage({ action: 'getPoolStatus' }, (res) => {
-    if (chrome.runtime.lastError || !res?.ok) return;
+    if (chrome.runtime.lastError || !res?.ok || !res?.status) return;
     const s = res.status;
     const gActive = Math.max(0, s.geminiTotal - s.geminiCooling);
     const qActive = Math.max(0, s.groqTotal - s.groqCooling);

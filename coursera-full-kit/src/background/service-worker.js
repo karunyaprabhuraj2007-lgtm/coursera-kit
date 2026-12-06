@@ -16,6 +16,21 @@ const GEMINI_FALLBACK_MODELS = [
 ];
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
+async function fetchWithTimeout(url, options = {}, timeoutMs = 25000) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    return await fetch(url, { ...options, signal: controller.signal });
+  } catch (err) {
+    if (err?.name === 'AbortError') {
+      throw new Error(`Request timed out after ${Math.round(timeoutMs / 1000)}s.`);
+    }
+    throw err;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 let fullCourseState = {
   runId: null,
   running: false,
@@ -222,11 +237,31 @@ async function runFullCourseMode({ tabId, courseInput, autoSubmit = true, quizze
   try {
     if (targetSlug) {
       const welcomeUrl = `https://www.coursera.org/learn/${targetSlug}/home/welcome`;
-      if (!activeTabId) {
+      if (activeTabId) {
+        const existingTab = await chrome.tabs.get(activeTabId).catch(() => null);
+        if (!existingTab || /^(chrome|chrome-extension|devtools|about):/i.test(existingTab.url || '')) {
+          activeTabId = await createTab(welcomeUrl);
+          await updateFullCourseState({ tabId: activeTabId });
+        }
+      } else {
         activeTabId = await createTab(welcomeUrl);
         await updateFullCourseState({ tabId: activeTabId });
       }
-      const ready = await navigateAndWaitForContent(activeTabId, welcomeUrl);
+
+      const currentTab = await chrome.tabs.get(activeTabId).catch(() => null);
+      const alreadyInCourse =
+        currentTab?.url &&
+        new RegExp(`coursera\\.org\\/learn\\/${targetSlug.replace(/[.*+?^${}()|[\\]\\\\]/g, '\\\\$&')}(?:\\/|$|\\?|#)`, 'i').test(
+          currentTab.url
+        );
+
+      let ready = false;
+      if (alreadyInCourse) {
+        ready = await waitForContentReady(activeTabId, 6000);
+      }
+      if (!ready) {
+        ready = await navigateAndWaitForContent(activeTabId, welcomeUrl);
+      }
       if (!ready) {
         throw new Error('Course page did not load Coursera content script in time. Ensure you are signed in.');
       }
@@ -562,17 +597,21 @@ async function callGemini({ prompt, apiKey, model, maxOutputTokens }) {
     generationConfig.responseMimeType = 'application/json';
   }
 
-  const response = await fetch(endpoint, {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      'x-goog-api-key': apiKey,
+  const response = await fetchWithTimeout(
+    endpoint,
+    {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'x-goog-api-key': apiKey,
+      },
+      body: JSON.stringify({
+        contents: [{ parts: [{ text: prompt }] }],
+        generationConfig,
+      }),
     },
-    body: JSON.stringify({
-      contents: [{ parts: [{ text: prompt }] }],
-      generationConfig,
-    }),
-  });
+    25000
+  );
 
   const data = await response.json().catch(() => ({}));
 
@@ -799,11 +838,15 @@ async function callOpenAICompatible({ endpoint, apiKey, model, prompt, maxTokens
   };
   if (maxTokens) body.max_tokens = maxTokens;
 
-  const response = await fetch(endpoint, {
-    method: 'POST',
-    headers,
-    body: JSON.stringify(body),
-  });
+  const response = await fetchWithTimeout(
+    endpoint,
+    {
+      method: 'POST',
+      headers,
+      body: JSON.stringify(body),
+    },
+    25000
+  );
 
   const data = await response.json().catch(() => ({}));
   if (!response.ok) {
@@ -818,13 +861,6 @@ async function callOpenAICompatible({ endpoint, apiKey, model, prompt, maxTokens
   }
 
   return { text, modelUsed: model };
-}
-
-function parseKeyList(raw) {
-  return String(raw || '')
-    .split(/[\n,]+/)
-    .map((k) => k.trim())
-    .filter(Boolean);
 }
 
 async function callChromeBuiltinAI(prompt) {
@@ -849,7 +885,7 @@ async function discoverOllamaBaseAndModels() {
   const bases = ['http://127.0.0.1:11434', 'http://localhost:11434'];
   for (const base of bases) {
     try {
-      const res = await fetch(`${base}/api/tags`);
+      const res = await fetchWithTimeout(`${base}/api/tags`, {}, 3000);
       if (!res.ok) continue;
       const data = await res.json().catch(() => ({}));
       const models = (data.models || []).map((m) => m.name).filter(Boolean);
@@ -879,11 +915,15 @@ async function callLocalOllama({ prompt, preferredModel, maxTokens }) {
   };
   if (maxTokens) body.max_tokens = maxTokens;
 
-  const response = await fetch(`${discovered.base}/v1/chat/completions`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(body),
-  });
+  const response = await fetchWithTimeout(
+    `${discovered.base}/v1/chat/completions`,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+    },
+    30000
+  );
 
   if (response.status === 403) {
     throw new Error('Ollama blocked extension origin (run with OLLAMA_ORIGINS="*").');
