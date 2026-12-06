@@ -1,14 +1,21 @@
 /**
- * Coursera Full Kit — Quiz & Assignment Scraper + DOM Answer Applicator
+ * Coursera Full Kit — Quiz & Assignment Scraper, DOM Applicator, and Auto-Submitter
  */
 (function () {
   const root = (window.CourseraFullKit = window.CourseraFullKit || {});
+  const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
   function normalizeText(str) {
     return String(str || '')
       .replace(/\s+/g, ' ')
       .trim()
       .toLowerCase();
+  }
+
+  function isVisible(el) {
+    if (!el || el.disabled || el.getAttribute('aria-disabled') === 'true') return false;
+    const rect = el.getBoundingClientRect();
+    return rect.width > 0 && rect.height > 0;
   }
 
   function findQuestionBlocks() {
@@ -19,7 +26,7 @@
     );
     if (primary.length > 0) return primary;
 
-    // Resilient fallback: walk up from prompt nodes if Coursera renames hashed CSS classes
+    // Resilient fallback: walk up from prompt nodes if Coursera renames CSS classes
     const prompts = document.querySelectorAll('[id^="prompt-"]');
     const seen = new Set();
     const fallbackBlocks = [];
@@ -114,7 +121,11 @@
     questionBlocks.forEach((block, index) => {
       const currentNumber = index + 1;
       const answerData = correctAnswers.find((q) => q.questionNumber === currentNumber);
-      if (!answerData || !Array.isArray(answerData.correctOptions) || answerData.correctOptions.length === 0) {
+      if (
+        !answerData ||
+        !Array.isArray(answerData.correctOptions) ||
+        answerData.correctOptions.length === 0
+      ) {
         return;
       }
 
@@ -172,51 +183,240 @@
     return appliedCount;
   }
 
-  function solveCurrentQuiz(courseContext) {
-    return new Promise((resolve) => {
-      const questions = scrapeAssessment();
-      if (!questions || questions.length === 0) {
-        root.banner?.show('No quiz questions detected on this page.', 'error', 4500);
-        resolve({ success: false, error: 'No questions found. Open an active quiz or assignment attempt.' });
-        return;
+  function findStartButton() {
+    const scope = document.querySelector('main, [role="main"]') || document.body;
+    if (!scope) return null;
+
+    const testIdBtn = scope.querySelector(
+      '[data-testid="start-attempt-button"], [data-testid="resume-attempt-button"], [data-testid="retry-attempt-button"]'
+    );
+    if (isVisible(testIdBtn)) return testIdBtn;
+
+    const candidates = Array.from(scope.querySelectorAll('button, a[role="button"]'));
+    const startPatterns = [
+      /^start\s*(assignment|quiz|exam|assessment)?$/i,
+      /^resume(\s*(assignment|quiz|exam))?$/i,
+      /^try\s*again$/i,
+      /^retake(\s*(assignment|quiz|exam))?$/i,
+      /^open\s*assessment$/i,
+      /^continue$/i,
+    ];
+
+    return (
+      candidates.find((btn) => {
+        if (!isVisible(btn)) return false;
+        const txt = normalizeText(btn.innerText);
+        return startPatterns.some((re) => re.test(txt));
+      }) || null
+    );
+  }
+
+  function checkHonorCodeBoxes() {
+    const checkboxes = Array.from(document.querySelectorAll('input[type="checkbox"]'));
+    let checkedAny = false;
+
+    for (const cb of checkboxes) {
+      if (cb.closest('.rc-Option')) continue; // Never touch quiz answer checkboxes
+      if (cb.checked) continue;
+
+      const labelText = normalizeText(
+        cb.closest('label')?.innerText || cb.parentElement?.innerText || cb.getAttribute('aria-label')
+      );
+      if (
+        /honor|agree|understand|own work|acknowledge|terms|attest/.test(labelText) ||
+        cb.closest('[data-testid*="honor"], [data-testid*="agreement"]')
+      ) {
+        cb.click();
+        checkedAny = true;
+      }
+    }
+    return checkedAny;
+  }
+
+  function findSubmitButton(scope = document) {
+    const testIdMatch = scope.querySelector(
+      '[data-testid="submit-button"], [data-testid="assignment-submit-button"]'
+    );
+    if (isVisible(testIdMatch)) return testIdMatch;
+
+    const buttons = Array.from(scope.querySelectorAll('button'));
+    const submitPatterns = [
+      /^submit$/i,
+      /^submit\s*(assignment|quiz|exam|answers)$/i,
+      /^yes,\s*submit$/i,
+      /^confirm(\s*submit)?$/i,
+    ];
+
+    return (
+      buttons.find((btn) => {
+        if (!isVisible(btn)) return false;
+        const txt = normalizeText(btn.innerText);
+        return submitPatterns.some((re) => re.test(txt));
+      }) || null
+    );
+  }
+
+  async function waitForQuestionsOrCover(timeoutMs = 12000) {
+    const start = Date.now();
+    let seenStartCount = 0;
+
+    while (Date.now() - start < timeoutMs) {
+      const blocks = findQuestionBlocks();
+      if (blocks.length > 0) {
+        return { state: 'questions', count: blocks.length };
       }
 
-      root.banner?.show(`Analyzing ${questions.length} question(s) with Gemini AI...`, 'info');
+      const startBtn = findStartButton();
+      if (startBtn) {
+        seenStartCount += 1;
+        // Confirm button persists across two polls so React has finished rendering
+        if (seenStartCount >= 2) {
+          return { state: 'cover', startBtn };
+        }
+      } else {
+        seenStartCount = 0;
+      }
 
+      await sleep(450);
+    }
+
+    return { state: 'none' };
+  }
+
+  function requestAI(questions, courseContext) {
+    return new Promise((resolve, reject) => {
       chrome.runtime.sendMessage(
         { action: 'fetchAIExplanation', questions, courseContext },
         (aiResponse) => {
           if (chrome.runtime.lastError) {
-            const msg = chrome.runtime.lastError.message || 'Background worker error.';
-            root.banner?.show(msg, 'error', 5000);
-            resolve({ success: false, error: msg });
+            reject(new Error(chrome.runtime.lastError.message || 'Background worker error.'));
             return;
           }
-
           if (aiResponse?.error) {
-            root.banner?.show(aiResponse.error, 'error', 5500);
-            resolve({ success: false, error: aiResponse.error });
+            reject(new Error(aiResponse.error));
             return;
           }
-
-          if (aiResponse?.result) {
-            const applied = applyAnswersToDOM(aiResponse.result);
-            const msg = `Applied answers for ${questions.length} question(s)!`;
-            root.banner?.show(msg, 'success', 4500);
-            resolve({ success: true, count: questions.length, applied, answers: aiResponse.result });
+          if (!aiResponse?.result) {
+            reject(new Error('Unexpected empty response from AI.'));
             return;
           }
-
-          root.banner?.show('Unexpected empty response from AI.', 'error', 4500);
-          resolve({ success: false, error: 'Unexpected empty response from AI.' });
+          resolve(aiResponse.result);
         }
       );
     });
+  }
+
+  async function submitQuizAttempt() {
+    checkHonorCodeBoxes();
+    await sleep(300);
+
+    const submitBtn = findSubmitButton(document.querySelector('main, [role="main"]') || document);
+    if (!submitBtn) {
+      return { submitted: false, reason: 'Submit button not found on page.' };
+    }
+
+    submitBtn.click();
+    await sleep(750);
+
+    // Handle Coursera's confirmation dialog if one appears
+    const dialog = document.querySelector('[role="dialog"]');
+    if (dialog) {
+      checkHonorCodeBoxes();
+      await sleep(200);
+      const confirmBtn = findSubmitButton(dialog);
+      if (confirmBtn) {
+        confirmBtn.click();
+        await sleep(1800);
+      }
+    } else {
+      await sleep(1500);
+    }
+
+    return { submitted: true };
+  }
+
+  async function solveCurrentQuiz(courseContext, { autoSubmit = false } = {}) {
+    const questions = scrapeAssessment();
+    if (!questions || questions.length === 0) {
+      root.banner?.show('No quiz questions detected on this page.', 'error', 4500);
+      return {
+        success: false,
+        error: 'No questions found. Open an active quiz or assignment attempt.',
+      };
+    }
+
+    root.banner?.show(`Analyzing ${questions.length} question(s) with Gemini AI...`, 'info');
+
+    try {
+      const answers = await requestAI(questions, courseContext);
+      const applied = applyAnswersToDOM(answers);
+      await sleep(500);
+
+      if (autoSubmit) {
+        root.banner?.show(`Submitting ${questions.length} answered question(s)...`, 'info');
+        const submitRes = await submitQuizAttempt();
+        if (submitRes.submitted) {
+          root.banner?.show(`Solved & submitted ${questions.length} question(s)!`, 'success', 4500);
+          return { success: true, submitted: true, count: questions.length, applied, answers };
+        }
+        root.banner?.show(
+          `Filled ${questions.length} question(s) (${submitRes.reason})`,
+          'warning',
+          5000
+        );
+        return {
+          success: true,
+          submitted: false,
+          warning: submitRes.reason,
+          count: questions.length,
+          applied,
+          answers,
+        };
+      }
+
+      root.banner?.show(`Applied answers for ${questions.length} question(s)!`, 'success', 4500);
+      return { success: true, submitted: false, count: questions.length, applied, answers };
+    } catch (err) {
+      root.banner?.show(err.message, 'error', 5500);
+      return { success: false, error: err.message };
+    }
+  }
+
+  async function processQuizForFullCourse({ autoSubmit = true, courseContext } = {}) {
+    root.banner?.show('Full Course Mode: Waiting for assessment to load...', 'info');
+    let ready = await waitForQuestionsOrCover(12000);
+
+    if (ready.state === 'cover' && ready.startBtn) {
+      root.banner?.show('Full Course Mode: Opening assessment attempt...', 'info');
+      checkHonorCodeBoxes();
+      ready.startBtn.click();
+      await sleep(1200);
+      ready = await waitForQuestionsOrCover(10000);
+    }
+
+    if (ready.state !== 'questions') {
+      return {
+        status: 'skipped',
+        reason: 'No solvable quiz questions found (locked, peer/programming, or already graded).',
+      };
+    }
+
+    const res = await solveCurrentQuiz(courseContext, { autoSubmit });
+    if (!res.success) {
+      return { status: 'error', reason: res.error || 'Failed to solve quiz.' };
+    }
+
+    return {
+      status: res.submitted ? 'submitted' : 'filled',
+      questionsCount: res.count,
+      warning: res.warning || null,
+    };
   }
 
   root.quiz = {
     scrapeAssessment,
     applyAnswersToDOM,
     solveCurrentQuiz,
+    processQuizForFullCourse,
   };
 })();

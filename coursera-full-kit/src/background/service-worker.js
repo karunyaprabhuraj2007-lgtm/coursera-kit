@@ -1,10 +1,304 @@
 /**
  * Coursera Full Kit — Background Service Worker
- * Handles Gemini AI quiz-solving requests and API key validation.
+ * Handles Gemini AI quiz-solving requests, API key checks, and Full-Course Auto Mode orchestration.
  */
 
 const DEFAULT_MODEL = 'gemini-3-flash-preview';
 const GEMINI_API_BASE = 'https://generativelanguage.googleapis.com/v1beta/models';
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+let fullCourseState = {
+  runId: null,
+  running: false,
+  stopRequested: false,
+  tabId: null,
+  courseSlug: null,
+  autoSubmit: true,
+  phase: 'idle',
+  message: '',
+  mediaCurrent: 0,
+  mediaTotal: 0,
+  quizzes: [],
+  quizIndex: 0,
+  results: [],
+};
+
+async function persistFullCourseState() {
+  try {
+    await chrome.storage.local.set({ fullCourseState });
+  } catch (_) {
+    // Ignore storage quota errors
+  }
+  try {
+    chrome.runtime.sendMessage({ action: 'fullCourseStateUpdate', state: fullCourseState });
+  } catch (_) {
+    // Popup may be closed
+  }
+}
+
+async function updateFullCourseState(patch) {
+  fullCourseState = { ...fullCourseState, ...patch };
+  await persistFullCourseState();
+}
+
+function sendTabMessage(tabId, payload) {
+  return new Promise((resolve, reject) => {
+    chrome.tabs.sendMessage(tabId, payload, (response) => {
+      if (chrome.runtime.lastError) {
+        reject(new Error(chrome.runtime.lastError.message));
+        return;
+      }
+      resolve(response);
+    });
+  });
+}
+
+function waitForTabLoad(tabId, url, timeoutMs = 25000) {
+  return new Promise((resolve, reject) => {
+    let settled = false;
+
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      chrome.tabs.onUpdated.removeListener(onUpdated);
+      resolve(); // Proceed to content ping even if SPA kept loading subresources
+    }, timeoutMs);
+
+    function onUpdated(updatedTabId, changeInfo) {
+      if (updatedTabId === tabId && changeInfo.status === 'complete') {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        chrome.tabs.onUpdated.removeListener(onUpdated);
+        resolve();
+      }
+    }
+
+    chrome.tabs.onUpdated.addListener(onUpdated);
+    chrome.tabs.update(tabId, { url }, () => {
+      if (chrome.runtime.lastError && !settled) {
+        settled = true;
+        clearTimeout(timer);
+        chrome.tabs.onUpdated.removeListener(onUpdated);
+        reject(new Error(chrome.runtime.lastError.message));
+      }
+    });
+  });
+}
+
+async function navigateAndWaitForContent(tabId, url) {
+  await waitForTabLoad(tabId, url);
+  const deadline = Date.now() + 10000;
+  while (Date.now() < deadline) {
+    try {
+      const pong = await sendTabMessage(tabId, { action: 'pingContent' });
+      if (pong?.ok) {
+        await sleep(600);
+        return true;
+      }
+    } catch (_) {
+      // Content script not ready yet
+    }
+    await sleep(400);
+  }
+  return false;
+}
+
+async function runFullCourseMode({ tabId, autoSubmit = true }) {
+  if (fullCourseState.running) {
+    throw new Error('Full Course Mode is already running.');
+  }
+
+  const { userApiKey } = await chrome.storage.local.get(['userApiKey']);
+  if (!userApiKey || !userApiKey.trim()) {
+    throw new Error(
+      'Gemini API key is required for Full Course Mode to solve quizzes. Add your key in Settings first.'
+    );
+  }
+
+  const runId = Date.now();
+  await updateFullCourseState({
+    runId,
+    running: true,
+    stopRequested: false,
+    tabId,
+    courseSlug: null,
+    autoSubmit: Boolean(autoSubmit),
+    phase: 'media',
+    message: 'Phase 1/2: Completing all videos & readings...',
+    mediaCurrent: 0,
+    mediaTotal: 0,
+    quizzes: [],
+    quizIndex: 0,
+    results: [],
+  });
+
+  try {
+    // Phase 1: Complete all lectures & readings and gather assessment list
+    const mediaRes = await sendTabMessage(tabId, { action: 'runMediaAndGetQuizzes' });
+
+    if (fullCourseState.runId !== runId) return;
+
+    if (!mediaRes?.success) {
+      throw new Error(mediaRes?.error || 'Failed during Phase 1 (videos & readings).');
+    }
+
+    if (fullCourseState.stopRequested || mediaRes.summary?.stopped) {
+      await updateFullCourseState({
+        running: false,
+        phase: 'stopped',
+        message: 'Full Course Mode stopped during media completion.',
+      });
+      return;
+    }
+
+    const quizzes = mediaRes.quizzes || [];
+    const mediaTotal = mediaRes.summary?.total || 0;
+    const mediaCompleted = mediaRes.summary?.completed || 0;
+
+    await updateFullCourseState({
+      courseSlug: mediaRes.courseSlug,
+      mediaCurrent: mediaCompleted,
+      mediaTotal,
+      quizzes,
+      quizIndex: 0,
+    });
+
+    if (quizzes.length === 0) {
+      const doneMsg = `Full Course Complete! Completed ${mediaCompleted}/${mediaTotal} videos & readings (no quizzes found).`;
+      await updateFullCourseState({
+        running: false,
+        phase: 'done',
+        message: doneMsg,
+      });
+      await sendTabMessage(tabId, {
+        action: 'showBanner',
+        text: doneMsg,
+        type: 'success',
+        autoHideMs: 6500,
+      }).catch(() => {});
+      return;
+    }
+
+    // Phase 2: Iterate over every quiz/assessment in the course
+    await updateFullCourseState({
+      phase: 'quizzes',
+      message: `Phase 2/2: Starting ${quizzes.length} quiz/assignment item(s)...`,
+    });
+
+    for (let i = 0; i < quizzes.length; i += 1) {
+      if (fullCourseState.runId !== runId || fullCourseState.stopRequested) {
+        await updateFullCourseState({
+          running: false,
+          phase: 'stopped',
+          message: `Stopped after ${i} / ${quizzes.length} quizzes.`,
+        });
+        await sendTabMessage(tabId, {
+          action: 'showBanner',
+          text: fullCourseState.message,
+          type: 'warning',
+          autoHideMs: 5000,
+        }).catch(() => {});
+        return;
+      }
+
+      const quiz = quizzes[i];
+      await updateFullCourseState({
+        quizIndex: i,
+        message: `Phase 2/2: Quiz ${i + 1}/${quizzes.length} — ${quiz.name}`,
+      });
+
+      const ready = await navigateAndWaitForContent(tabId, quiz.url);
+      if (fullCourseState.runId !== runId || fullCourseState.stopRequested) {
+        await updateFullCourseState({
+          running: false,
+          phase: 'stopped',
+          message: `Stopped at Quiz ${i + 1} / ${quizzes.length}.`,
+        });
+        return;
+      }
+
+      let outcome;
+      if (!ready) {
+        outcome = {
+          id: quiz.id,
+          name: quiz.name,
+          status: 'error',
+          reason: 'Page content script did not respond in time.',
+        };
+      } else {
+        await sendTabMessage(tabId, {
+          action: 'showBanner',
+          text: `Full Course Mode (${i + 1}/${quizzes.length}): ${quiz.name}`,
+          type: 'info',
+        }).catch(() => {});
+
+        try {
+          const res = await sendTabMessage(tabId, {
+            action: 'processQuizPageForAutoMode',
+            autoSubmit: Boolean(autoSubmit),
+          });
+          outcome = {
+            id: quiz.id,
+            name: quiz.name,
+            status: res?.status || 'error',
+            reason: res?.reason || res?.warning || '',
+            questionsCount: res?.questionsCount || 0,
+          };
+        } catch (err) {
+          outcome = {
+            id: quiz.id,
+            name: quiz.name,
+            status: 'error',
+            reason: err.message,
+          };
+        }
+      }
+
+      await updateFullCourseState({
+        results: [...fullCourseState.results, outcome],
+      });
+
+      await sleep(1400);
+    }
+
+    const solvedCount = fullCourseState.results.filter(
+      (r) => r.status === 'submitted' || r.status === 'filled'
+    ).length;
+    const skippedCount = fullCourseState.results.filter((r) => r.status === 'skipped').length;
+    const finalMsg = `Full Course Complete! Media: ${mediaCompleted}/${mediaTotal} · Quizzes solved: ${solvedCount}/${quizzes.length}${
+      skippedCount ? ` (${skippedCount} skipped)` : ''
+    }`;
+
+    await updateFullCourseState({
+      running: false,
+      phase: 'done',
+      quizIndex: quizzes.length,
+      message: finalMsg,
+    });
+
+    await sendTabMessage(tabId, {
+      action: 'showBanner',
+      text: finalMsg,
+      type: 'success',
+      autoHideMs: 8000,
+    }).catch(() => {});
+  } catch (err) {
+    await updateFullCourseState({
+      running: false,
+      phase: 'error',
+      message: err.message || 'Full Course Mode encountered an error.',
+    });
+    await sendTabMessage(tabId, {
+      action: 'showBanner',
+      text: fullCourseState.message,
+      type: 'error',
+      autoHideMs: 6000,
+    }).catch(() => {});
+  }
+}
+
+// ===== GEMINI AI HELPERS =====
 
 function buildQuizPrompt(questionsArray, courseContext) {
   const contextLine = courseContext?.courseSlug
@@ -47,12 +341,10 @@ function parseJsonArrayFromModel(rawText) {
     const parsed = JSON.parse(cleaned);
     if (Array.isArray(parsed)) return parsed;
   } catch (_) {
-    // Fallback: extract outermost JSON array if extra text slipped in
     const start = cleaned.indexOf('[');
     const end = cleaned.lastIndexOf(']');
     if (start !== -1 && end > start) {
-      const sliced = cleaned.slice(start, end + 1);
-      const parsed = JSON.parse(sliced);
+      const parsed = JSON.parse(cleaned.slice(start, end + 1));
       if (Array.isArray(parsed)) return parsed;
     }
   }
@@ -99,7 +391,7 @@ async function getAIResponse(questionsArray, courseContext) {
   const model = storageData.geminiModel?.trim() || DEFAULT_MODEL;
 
   if (!apiKey) {
-    throw new Error('Gemini API key is missing. Add it in the AI Settings tab first.');
+    throw new Error('Gemini API key is missing. Add it in the Settings tab first.');
   }
 
   const prompt = buildQuizPrompt(questionsArray, courseContext);
@@ -151,4 +443,66 @@ chrome.runtime.onMessage.addListener((request, _sender, sendResponse) => {
       .catch((error) => sendResponse({ ok: false, error: error.message || 'Connection test failed.' }));
     return true;
   }
+
+  if (request.action === 'startFullCourseMode') {
+    if (fullCourseState.running) {
+      sendResponse({ success: false, error: 'Full Course Mode is already running.' });
+      return false;
+    }
+    chrome.storage.local.get(['userApiKey'], (data) => {
+      if (!data.userApiKey || !data.userApiKey.trim()) {
+        sendResponse({
+          success: false,
+          error: 'Gemini API key is missing. Add it in the Settings tab before starting Full Course Mode.',
+        });
+        return;
+      }
+      runFullCourseMode({
+        tabId: request.tabId,
+        autoSubmit: request.autoSubmit !== false,
+      });
+      sendResponse({ success: true });
+    });
+    return true;
+  }
+
+  if (request.action === 'stopFullCourseMode') {
+    if (fullCourseState.running) {
+      updateFullCourseState({
+        stopRequested: true,
+        message: 'Stopping Full Course Mode after current step...',
+      });
+      if (fullCourseState.tabId) {
+        sendTabMessage(fullCourseState.tabId, { action: 'stopBulkCompleted' }).catch(() => {});
+      }
+      sendResponse({ success: true });
+    } else {
+      sendResponse({ success: false, error: 'Full Course Mode is not running.' });
+    }
+    return false;
+  }
+
+  if (request.action === 'getFullCourseState') {
+    if (fullCourseState.running || fullCourseState.phase !== 'idle') {
+      sendResponse({ state: fullCourseState });
+      return false;
+    }
+    chrome.storage.local.get(['fullCourseState'], (data) => {
+      sendResponse({ state: data.fullCourseState || fullCourseState });
+    });
+    return true;
+  }
+
+  if (request.action === 'fullCourseMediaProgress') {
+    if (fullCourseState.running && fullCourseState.phase === 'media') {
+      updateFullCourseState({
+        mediaCurrent: request.current || 0,
+        mediaTotal: request.total || 0,
+        message: `Phase 1/2: ${request.message || 'Completing videos & readings...'}`,
+      });
+    }
+    return false;
+  }
+
+  return false;
 });

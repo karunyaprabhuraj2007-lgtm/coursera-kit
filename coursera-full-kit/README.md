@@ -4,10 +4,12 @@ Unified Manifest V3 Chrome Extension combining **Coursera Skip Tool** and **Cour
 
 ## Features
 
-- **Single-Item & Full-Course Media Completion (`Complete` tab)**
-  - Mark the current video lecture or supplement reading as completed.
-  - Bulk-complete all videos and readings in an enrolled course in rate-limited batches with live progress tracking, in-page banner updates, and a **Stop** button.
-  - Uses direct Coursera session cookies/CSRF headers (`courseraFetch`) with MAIN-world interceptor backup and full video progress fallback (`onDemandLectureVideos.v1` + `onDemandVideoProgresses.v1`).
+- **1-Click Full Course Mode (`Full Course` tab)**
+  - **Phase 1:** Completes all video lectures and supplement readings across the course in rate-limited batches.
+  - **Phase 2:** Navigates through every quiz/assignment in the course syllabus, opens/resumes the attempt, solves questions with Gemini AI, accepts the Honor Code checkbox, and submits automatically (configurable via the **Auto-start & auto-submit** toggle).
+  - Runs in the background service worker so progress continues across page navigations even if the popup closes, with a live **Stop** control and per-quiz status list.
+- **Single-Item & Media-Only Completion (`Full Course` tab)**
+  - Mark the current video lecture or reading complete, or run **Videos & Readings Only** without touching quizzes.
 - **AI Quiz & Assignment Solver (`Quiz AI` tab)**
   - Scrapes single-choice (`radio`), multiple-choice (`checkbox`), short text inputs, and Slate rich-text essays.
   - Solves detected questions via Google Gemini API (`gemini-3-flash-preview` default, configurable in Settings) and fills answers directly into the DOM.

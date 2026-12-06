@@ -73,7 +73,7 @@
     root.api?.updateCapture({ userId, courseSlug, authToken });
   });
 
-  async function runBulkCompletion() {
+  async function runBulkCompletion({ suppressDoneBanner = false } = {}) {
     if (bulkState.running) {
       return { success: false, error: 'Bulk completion is already running.' };
     }
@@ -85,7 +85,7 @@
     bulkState.failed = 0;
     bulkState.message = 'Initializing...';
 
-    root.banner?.show('Starting full-course media completion...', 'info');
+    root.banner?.show('Completing course videos & readings...', 'info');
     broadcastProgress({ ...bulkState, status: 'running' });
 
     try {
@@ -99,6 +99,17 @@
 
           root.banner?.show(message, 'info');
           broadcastProgress({ ...bulkState, status: 'running' });
+          try {
+            chrome.runtime.sendMessage({
+              action: 'fullCourseMediaProgress',
+              current,
+              total,
+              failed: failed || 0,
+              message,
+            });
+          } catch (_) {
+            // Ignore when background listener isn't tracking full-course mode
+          }
         },
       });
 
@@ -107,10 +118,12 @@
         ? `Stopped after ${summary.completed} / ${summary.total} items.`
         : summary.total === 0
         ? 'No videos or readings found in this course.'
-        : `Completed ${summary.completed} / ${summary.total} items! Refreshing or reload to see updated ticks.`;
+        : `Completed ${summary.completed} / ${summary.total} items!`;
 
       bulkState.message = doneMsg;
-      root.banner?.show(doneMsg, summary.stopped ? 'warning' : 'success', 6000);
+      if (!suppressDoneBanner || summary.stopped) {
+        root.banner?.show(doneMsg, summary.stopped ? 'warning' : 'success', 6000);
+      }
       broadcastProgress({
         ...bulkState,
         status: summary.stopped ? 'stopped' : 'done',
@@ -128,6 +141,17 @@
   }
 
   chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
+    if (message.action === 'pingContent') {
+      sendResponse({ ok: true });
+      return false;
+    }
+
+    if (message.action === 'showBanner') {
+      root.banner?.show(message.text, message.type || 'info', message.autoHideMs || 0);
+      sendResponse({ ok: true });
+      return false;
+    }
+
     if (message.action === 'getContext') {
       const context = root.api?.getCourseContext();
       if (!context) {
@@ -183,6 +207,32 @@
       return false;
     }
 
+    if (message.action === 'runMediaAndGetQuizzes') {
+      const context = root.api?.getCourseContext();
+      if (!context) {
+        sendResponse({ success: false, error: 'Open a Coursera course page first.' });
+        return false;
+      }
+
+      (async () => {
+        try {
+          const syllabus = await root.api.getCourseSyllabus(context.courseSlug);
+          const mediaResult = await runBulkCompletion({ suppressDoneBanner: true });
+          const quizzes = syllabus.items.filter((item) => item.category === 'assessment');
+          sendResponse({
+            success: mediaResult.success,
+            error: mediaResult.error,
+            summary: mediaResult.summary,
+            courseSlug: context.courseSlug,
+            quizzes,
+          });
+        } catch (err) {
+          sendResponse({ success: false, error: err.message });
+        }
+      })();
+      return true;
+    }
+
     if (message.action === 'stopBulkCompleted') {
       if (bulkState.running) {
         bulkState.stopRequested = true;
@@ -197,8 +247,20 @@
     if (message.action === 'solveQuizDirectly') {
       const context = root.api?.getCourseContext();
       sendResponse({ status: 'started' });
-      root.quiz?.solveCurrentQuiz(context);
+      root.quiz?.solveCurrentQuiz(context, { autoSubmit: Boolean(message.autoSubmit) });
       return false;
+    }
+
+    if (message.action === 'processQuizPageForAutoMode') {
+      const context = root.api?.getCourseContext();
+      root.quiz
+        .processQuizForFullCourse({
+          autoSubmit: message.autoSubmit !== false,
+          courseContext: context,
+        })
+        .then((res) => sendResponse(res))
+        .catch((err) => sendResponse({ status: 'error', reason: err.message }));
+      return true;
     }
 
     if (message.action === 'getSelection') {

@@ -97,8 +97,72 @@ function updateBulkProgressUI(state) {
   setLoading(
     'btn-skip-all',
     Boolean(state.running),
-    state.running ? 'Completing Course...' : 'Complete All Videos & Readings'
+    state.running ? 'Completing...' : 'Videos & Readings Only'
   );
+}
+
+function updateFullCourseUI(state) {
+  const box = document.getElementById('full-course-progress');
+  const msg = document.getElementById('fc-msg');
+  const pctEl = document.getElementById('fc-pct');
+  const bar = document.getElementById('fc-bar');
+  const stopBtn = document.getElementById('btn-stop-full-course');
+  const resultsBox = document.getElementById('fc-results');
+
+  if (!state || state.phase === 'idle') {
+    box.classList.add('hidden');
+    return;
+  }
+
+  box.classList.remove('hidden');
+  msg.textContent = state.message || 'Working...';
+
+  let pct = 0;
+  if (state.phase === 'done') {
+    pct = 100;
+  } else if (state.phase === 'media') {
+    const mediaRatio = state.mediaTotal > 0 ? state.mediaCurrent / state.mediaTotal : 0;
+    pct = Math.round(mediaRatio * 50);
+  } else if (state.phase === 'quizzes') {
+    const quizTotal = state.quizzes?.length || 1;
+    const quizDone = state.results?.length || 0;
+    pct = Math.min(99, 50 + Math.round((quizDone / quizTotal) * 50));
+  }
+
+  bar.style.width = `${pct}%`;
+  pctEl.textContent = `${pct}%`;
+
+  stopBtn.classList.toggle('hidden', !state.running);
+  setLoading(
+    'btn-full-course',
+    Boolean(state.running),
+    state.running ? 'Full Course Mode Running...' : 'Complete Entire Course (All-in-One)'
+  );
+
+  const results = state.results || [];
+  resultsBox.innerHTML = '';
+  if (results.length > 0) {
+    resultsBox.classList.remove('hidden');
+    for (const r of results) {
+      const row = document.createElement('div');
+      row.className = 'fc-result-item';
+
+      const name = document.createElement('span');
+      name.className = 'fc-result-name';
+      name.textContent = r.name || r.id;
+      name.title = r.reason || r.name || '';
+
+      const badge = document.createElement('span');
+      badge.className = `fc-badge ${r.status || 'error'}`;
+      badge.textContent = r.status || 'error';
+
+      row.appendChild(name);
+      row.appendChild(badge);
+      resultsBox.appendChild(row);
+    }
+  } else {
+    resultsBox.classList.add('hidden');
+  }
 }
 
 // ===== TAB & CONTEXT LOADING =====
@@ -117,7 +181,20 @@ async function sendToActiveTab(payload) {
   return { tab, response: await chrome.tabs.sendMessage(tab.id, payload) };
 }
 
+async function loadFullCourseState() {
+  return new Promise((resolve) => {
+    chrome.runtime.sendMessage({ action: 'getFullCourseState' }, (res) => {
+      if (res?.state) {
+        updateFullCourseUI(res.state);
+      }
+      resolve(res?.state || null);
+    });
+  });
+}
+
 async function loadContext() {
+  const fcState = await loadFullCourseState();
+
   try {
     const { response } = await sendToActiveTab({ action: 'getContext' });
     if (!response || response.error) {
@@ -143,10 +220,11 @@ async function loadContext() {
       response.itemType === 'lecture' || response.itemType === 'supplement';
     document.getElementById('btn-skip-current').disabled = !canSkipSingle;
 
-    updateBulkProgressUI(response.bulkState);
+    if (!fcState?.running) {
+      updateBulkProgressUI(response.bulkState);
+    }
 
-    // Auto-switch to Quiz AI tab if quiz questions are detected on the page
-    if (response.questionsCount > 0 && !response.bulkState?.running) {
+    if (response.questionsCount > 0 && !response.bulkState?.running && !fcState?.running) {
       switchTab('quiz');
     }
   } catch (_) {
@@ -163,7 +241,51 @@ async function loadContext() {
   }
 }
 
-// ===== COMPLETE ACTIONS =====
+// ===== FULL COURSE MODE (1-CLICK) =====
+
+document.getElementById('btn-full-course').addEventListener('click', async () => {
+  hideAlert();
+  const autoSubmit = document.getElementById('chk-auto-submit').checked;
+
+  try {
+    const tab = await getActiveCourseraTab();
+    if (!tab) throw new Error('Open a Coursera course page (/learn/...) first.');
+
+    setLoading('btn-full-course', true, 'Starting Full Course Mode...');
+    chrome.runtime.sendMessage(
+      { action: 'startFullCourseMode', tabId: tab.id, autoSubmit },
+      (res) => {
+        if (!res?.success) {
+          setLoading('btn-full-course', false, 'Complete Entire Course (All-in-One)');
+          showAlert('error', res?.error || 'Could not start Full Course Mode.');
+          return;
+        }
+        updateFullCourseUI({
+          running: true,
+          phase: 'media',
+          mediaCurrent: 0,
+          mediaTotal: 0,
+          quizzes: [],
+          results: [],
+          message: 'Phase 1/2: Completing all videos & readings...',
+        });
+      }
+    );
+  } catch (err) {
+    setLoading('btn-full-course', false, 'Complete Entire Course (All-in-One)');
+    showAlert('error', err.message);
+  }
+});
+
+document.getElementById('btn-stop-full-course').addEventListener('click', () => {
+  chrome.runtime.sendMessage({ action: 'stopFullCourseMode' }, (res) => {
+    if (res?.success) {
+      document.getElementById('fc-msg').textContent = 'Stopping after current step...';
+    }
+  });
+});
+
+// ===== GRANULAR MEDIA ACTIONS =====
 
 document.getElementById('btn-skip-current').addEventListener('click', async () => {
   hideAlert();
@@ -179,7 +301,7 @@ document.getElementById('btn-skip-current').addEventListener('click', async () =
   } catch (err) {
     showAlert('error', err.message);
   } finally {
-    setLoading('btn-skip-current', false, 'Complete Current Item');
+    setLoading('btn-skip-current', false, 'Current Item');
   }
 });
 
@@ -190,7 +312,7 @@ document.getElementById('btn-skip-all').addEventListener('click', async () => {
     running: true,
     current: 0,
     total: 0,
-    message: 'Starting course completion...',
+    message: 'Starting media completion...',
   });
 
   try {
@@ -200,7 +322,7 @@ document.getElementById('btn-skip-all').addEventListener('click', async () => {
     }
   } catch (err) {
     showAlert('error', err.message);
-    setLoading('btn-skip-all', false, 'Complete All Videos & Readings');
+    setLoading('btn-skip-all', false, 'Videos & Readings Only');
     document.getElementById('bulk-progress').classList.add('hidden');
   }
 });
@@ -219,8 +341,9 @@ document.getElementById('btn-stop-bulk').addEventListener('click', async () => {
 document.getElementById('btn-solve-quiz').addEventListener('click', async () => {
   hideAlert();
   setLoading('btn-solve-quiz', true, 'Contacting AI...');
+  const autoSubmit = document.getElementById('chk-quiz-auto-submit').checked;
   try {
-    await sendToActiveTab({ action: 'solveQuizDirectly' });
+    await sendToActiveTab({ action: 'solveQuizDirectly', autoSubmit });
     showAlert('info', 'AI solver started! Watch the status banner at the bottom of the Coursera page.');
   } catch (err) {
     showAlert('error', err.message);
@@ -429,7 +552,22 @@ document.getElementById('btn-open-coursera').addEventListener('click', () => {
 });
 
 chrome.runtime.onMessage.addListener((message) => {
+  if (message.action === 'fullCourseStateUpdate' && message.state) {
+    updateFullCourseUI(message.state);
+    if (message.state.phase === 'done') {
+      showAlert('success', message.state.message);
+    } else if (message.state.phase === 'stopped') {
+      showAlert('info', message.state.message);
+    } else if (message.state.phase === 'error') {
+      showAlert('error', message.state.message);
+    }
+    return;
+  }
+
   if (message.action === 'progressUpdate') {
+    const fcBox = document.getElementById('full-course-progress');
+    if (!fcBox.classList.contains('hidden')) return;
+
     updateBulkProgressUI(message);
     if (message.status === 'done') {
       showAlert('success', message.message || 'Course media completed!');

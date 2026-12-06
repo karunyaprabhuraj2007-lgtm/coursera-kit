@@ -18,7 +18,7 @@
         </div>
         <div>
           <h1>Coursera Full Kit</h1>
-          <p>Course &amp; Quiz Automation</p>
+          <p>1-Click Full Course &amp; AI Solver</p>
         </div>
       </div>
       <button id="btn-refresh" class="icon-btn" title="Refresh page context">
@@ -33,13 +33,13 @@
 
     <!-- Navigation Tabs -->
     <nav class="tabs" role="tablist">
-      <button class="tab active" data-tab="complete" role="tab" aria-selected="true">Complete</button>
+      <button class="tab active" data-tab="complete" role="tab" aria-selected="true">Full Course</button>
       <button class="tab" data-tab="quiz" role="tab" aria-selected="false">Quiz AI</button>
       <button class="tab" data-tab="syllabus" role="tab" aria-selected="false">Syllabus</button>
       <button class="tab" data-tab="settings" role="tab" aria-selected="false">Settings</button>
     </nav>
 
-    <!-- Context Card (Visible on course tabs when on Coursera) -->
+    <!-- Context Card -->
     <section id="context-card" class="card context-card hidden">
       <div class="card-badge">
         <span class="dot"></span>
@@ -59,24 +59,54 @@
       </div>
     </section>
 
-    <!-- Empty State when not on Coursera /learn/ -->
+    <!-- Empty State -->
     <section id="not-coursera-card" class="card empty-card hidden">
-      <p>Open any Coursera course page (<code>coursera.org/learn/...</code>) to automate videos, readings, or quizzes.</p>
+      <p>Open any Coursera course page (<code>coursera.org/learn/...</code>) to start 1-Click Full Course Mode or solve quizzes.</p>
       <button id="btn-open-coursera" class="btn btn-outline">Open Coursera</button>
     </section>
 
-    <!-- TAB 1: MEDIA & COURSE COMPLETION -->
+    <!-- TAB 1: FULL COURSE & MEDIA COMPLETION -->
     <section id="panel-complete" class="tab-panel active">
       <div id="complete-actions" class="stack hidden">
-        <button id="btn-skip-current" class="btn btn-primary">
-          <span class="spinner"></span>
-          <span class="btn-label">Complete Current Item</span>
-        </button>
+        <!-- Hero 1-Click Full Course Card -->
+        <div class="card hero-card stack">
+          <div class="hero-title">1-Click Full Course Mode</div>
+          <p class="hero-desc">Completes all videos &amp; readings, then opens and solves every quiz/assignment across the course.</p>
 
-        <button id="btn-skip-all" class="btn btn-magic">
-          <span class="spinner"></span>
-          <span class="btn-label">Complete All Videos &amp; Readings</span>
-        </button>
+          <label class="checkbox-row" for="chk-auto-submit">
+            <input type="checkbox" id="chk-auto-submit" checked />
+            <span>Auto-start &amp; auto-submit quizzes (accept Honor Code)</span>
+          </label>
+
+          <button id="btn-full-course" class="btn btn-magic">
+            <span class="spinner"></span>
+            <span class="btn-label">Complete Entire Course (All-in-One)</span>
+          </button>
+
+          <div id="full-course-progress" class="stack hidden">
+            <div class="progress-head">
+              <span id="fc-msg">Starting...</span>
+              <span id="fc-pct">0%</span>
+            </div>
+            <div class="progress-track">
+              <div id="fc-bar" class="progress-fill"></div>
+            </div>
+            <div id="fc-results" class="fc-results hidden"></div>
+            <button id="btn-stop-full-course" class="btn btn-danger btn-sm">Stop Full Course Mode</button>
+          </div>
+        </div>
+
+        <!-- Granular Media Actions -->
+        <div class="btn-row">
+          <button id="btn-skip-current" class="btn btn-primary">
+            <span class="spinner"></span>
+            <span class="btn-label">Current Item</span>
+          </button>
+          <button id="btn-skip-all" class="btn btn-outline">
+            <span class="spinner"></span>
+            <span class="btn-label">Videos &amp; Readings Only</span>
+          </button>
+        </div>
 
         <div id="bulk-progress" class="card progress-card hidden">
           <div class="progress-head">
@@ -86,10 +116,10 @@
           <div class="progress-track">
             <div id="bulk-bar" class="progress-fill"></div>
           </div>
-          <button id="btn-stop-bulk" class="btn btn-danger btn-sm">Stop Bulk Run</button>
+          <button id="btn-stop-bulk" class="btn btn-danger btn-sm">Stop</button>
         </div>
       </div>
-      <p class="hint">Works for enrolled courses. Quizzes &amp; graded exams are handled in the <strong>Quiz AI</strong> tab.</p>
+      <p class="hint">Requires an enrolled course. Full Course Mode also requires a Gemini API key in <strong>Settings</strong>.</p>
     </section>
 
     <!-- TAB 2: AI QUIZ SOLVER -->
@@ -105,6 +135,11 @@
             <span class="kv-val" id="lbl-active-model">gemini-3-flash-preview</span>
           </div>
         </div>
+
+        <label class="checkbox-row" for="chk-quiz-auto-submit">
+          <input type="checkbox" id="chk-quiz-auto-submit" />
+          <span>Auto-submit quiz after filling answers</span>
+        </label>
 
         <button id="btn-solve-quiz" class="btn btn-primary">
           <span class="spinner"></span>
@@ -191,7 +226,7 @@
     </section>
 
     <footer class="footer">
-      Coursera Full Kit v1.0 &middot; Local session &amp; user-provided Gemini key only
+      Coursera Full Kit v1.1 &middot; Local session &amp; user-provided Gemini key only
     </footer>
   </div>
 
