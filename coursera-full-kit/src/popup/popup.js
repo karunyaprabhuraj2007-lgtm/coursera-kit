@@ -236,7 +236,21 @@ async function getActiveCourseraTab() {
 async function sendToActiveTab(payload) {
   const tab = await getActiveCourseraTab();
   if (!tab) throw new Error('Open a Coursera course page (/learn/...) first.');
-  return { tab, response: await chrome.tabs.sendMessage(tab.id, payload) };
+  try {
+    return { tab, response: await chrome.tabs.sendMessage(tab.id, payload) };
+  } catch (err) {
+    if (/receiving end does not exist|could not establish connection/i.test(err?.message)) {
+      await new Promise((resolve) => {
+        chrome.runtime.sendMessage({ action: 'ensureTabInjected', tabId: tab.id }, () => {
+          void chrome.runtime.lastError;
+          resolve();
+        });
+      });
+      await new Promise((r) => setTimeout(r, 200));
+      return { tab, response: await chrome.tabs.sendMessage(tab.id, payload) };
+    }
+    throw err;
+  }
 }
 
 async function loadFullCourseState() {

@@ -52,7 +52,30 @@ async function updateFullCourseState(patch) {
   await persistFullCourseState();
 }
 
-function sendTabMessage(tabId, payload) {
+const CONTENT_SCRIPT_FILES = [
+  'src/content/banner.js',
+  'src/content/coursera-api.js',
+  'src/content/quiz-solver.js',
+  'src/content/main.js',
+];
+
+async function ensureContentScriptsInjected(tabId) {
+  try {
+    await chrome.scripting.executeScript({
+      target: { tabId },
+      files: ['src/content/intercept.js'],
+      world: 'MAIN',
+    });
+  } catch (_) {
+    // Ignore MAIN-world injection failures on non-matching pages
+  }
+  await chrome.scripting.executeScript({
+    target: { tabId },
+    files: CONTENT_SCRIPT_FILES,
+  });
+}
+
+function rawSendTabMessage(tabId, payload) {
   return new Promise((resolve, reject) => {
     chrome.tabs.sendMessage(tabId, payload, (response) => {
       if (chrome.runtime.lastError) {
@@ -62,6 +85,19 @@ function sendTabMessage(tabId, payload) {
       resolve(response);
     });
   });
+}
+
+async function sendTabMessage(tabId, payload) {
+  try {
+    return await rawSendTabMessage(tabId, payload);
+  } catch (err) {
+    if (/receiving end does not exist|could not establish connection/i.test(err?.message)) {
+      await ensureContentScriptsInjected(tabId);
+      await sleep(200);
+      return rawSendTabMessage(tabId, payload);
+    }
+    throw err;
+  }
 }
 
 function waitForTabLoad(tabId, url, timeoutMs = 25000) {
@@ -751,7 +787,7 @@ async function callGroqWithPool({ apiKeys, model, prompt, maxTokens }) {
   throw lastError || new Error('All Groq keys failed.');
 }
 
-async function callOpenAICompatible({ endpoint, apiKey, model, prompt, maxTokens }) {
+async function callOpenAICompatible({ endpoint, apiKey, model, prompt, maxTokens, extraBody }) {
   const headers = { 'Content-Type': 'application/json' };
   if (apiKey) headers.Authorization = `Bearer ${apiKey}`;
 
@@ -759,6 +795,7 @@ async function callOpenAICompatible({ endpoint, apiKey, model, prompt, maxTokens
     model,
     temperature: 0.1,
     messages: [{ role: 'user', content: prompt }],
+    ...extraBody,
   };
   if (maxTokens) body.max_tokens = maxTokens;
 
@@ -774,7 +811,8 @@ async function callOpenAICompatible({ endpoint, apiKey, model, prompt, maxTokens
     throw new Error(msg);
   }
 
-  const text = data?.choices?.[0]?.message?.content;
+  const msgObj = data?.choices?.[0]?.message;
+  const text = msgObj?.content || msgObj?.reasoning;
   if (!text) {
     throw new Error('AI API returned an empty response.');
   }
@@ -870,6 +908,7 @@ async function callKeylessPublicAI({ prompt, maxTokens }) {
           model,
           prompt,
           maxTokens,
+          extraBody: { seed: Math.floor(Math.random() * 1000000) },
         });
         return { text: res.text, modelUsed: `Free Cloud AI (${model})` };
       } catch (err) {
@@ -1282,6 +1321,13 @@ chrome.runtime.onMessage.addListener((request, _sender, sendResponse) => {
     return false;
   }
 
+  if (request.action === 'ensureTabInjected' && request.tabId) {
+    ensureContentScriptsInjected(request.tabId)
+      .then(() => sendResponse({ ok: true }))
+      .catch((err) => sendResponse({ ok: false, error: err.message }));
+    return true;
+  }
+
   if (request.action === 'stopFullCourseMode') {
     if (fullCourseState.running) {
       updateFullCourseState({
@@ -1293,7 +1339,14 @@ chrome.runtime.onMessage.addListener((request, _sender, sendResponse) => {
       }
       sendResponse({ success: true });
     } else {
-      sendResponse({ success: false, error: 'Full Course Mode is not running.' });
+      // Clear any stale running flag left in storage after an extension reload
+      updateFullCourseState({
+        running: false,
+        stopRequested: false,
+        phase: fullCourseState.phase === 'idle' ? 'stopped' : fullCourseState.phase,
+        message: 'Stopped.',
+      }).then(() => sendResponse({ success: true }));
+      return true;
     }
     return false;
   }
@@ -1303,8 +1356,23 @@ chrome.runtime.onMessage.addListener((request, _sender, sendResponse) => {
       sendResponse({ state: fullCourseState });
       return false;
     }
-    chrome.storage.local.get(['fullCourseState'], (data) => {
-      sendResponse({ state: data.fullCourseState || fullCourseState });
+    chrome.storage.local.get(['fullCourseState'], async (data) => {
+      const saved = data.fullCourseState || fullCourseState;
+      if (saved.running) {
+        // Service worker restarted / extension reloaded: clear stale running state
+        const recovered = {
+          ...saved,
+          running: false,
+          stopRequested: false,
+          phase: 'stopped',
+          message: 'Previous run ended on reload. Ready to start.',
+        };
+        fullCourseState = recovered;
+        await chrome.storage.local.set({ fullCourseState: recovered }).catch(() => {});
+        sendResponse({ state: recovered });
+        return;
+      }
+      sendResponse({ state: saved });
     });
     return true;
   }
