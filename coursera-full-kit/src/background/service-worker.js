@@ -97,9 +97,8 @@ function waitForTabLoad(tabId, url, timeoutMs = 25000) {
   });
 }
 
-async function navigateAndWaitForContent(tabId, url) {
-  await waitForTabLoad(tabId, url);
-  const deadline = Date.now() + 10000;
+async function waitForContentReady(tabId, timeoutMs = 10000) {
+  const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
     try {
       const pong = await sendTabMessage(tabId, { action: 'pingContent' });
@@ -113,6 +112,11 @@ async function navigateAndWaitForContent(tabId, url) {
     await sleep(400);
   }
   return false;
+}
+
+async function navigateAndWaitForContent(tabId, url) {
+  await waitForTabLoad(tabId, url);
+  return waitForContentReady(tabId, 10000);
 }
 
 function extractCourseSlug(input) {
@@ -355,9 +359,22 @@ async function runFullCourseMode({ tabId, courseInput, autoSubmit = true, quizze
         }).catch(() => {});
 
         try {
-          const res = await sendTabMessage(activeTabId, {
+          let res = await sendTabMessage(activeTabId, {
             action: 'processQuizPageForAutoMode',
             autoSubmit: Boolean(autoSubmit),
+          }).catch(async (err) => {
+            // If clicking "Start assignment" triggered a full-page reload to /attempt, wait for the new page and retry
+            if (/port closed|receiving end does not exist|back\/forward cache/i.test(err?.message)) {
+              await sleep(1000);
+              const reloadedReady = await waitForContentReady(activeTabId, 12000);
+              if (reloadedReady) {
+                return sendTabMessage(activeTabId, {
+                  action: 'processQuizPageForAutoMode',
+                  autoSubmit: Boolean(autoSubmit),
+                });
+              }
+            }
+            throw err;
           });
           outcome = {
             id: quiz.id,
