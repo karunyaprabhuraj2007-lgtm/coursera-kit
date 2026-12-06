@@ -243,10 +243,33 @@ async function runFullCourseMode({ tabId, courseInput, autoSubmit = true }) {
       return;
     }
 
-    // Phase 2: Iterate over every quiz/assessment/lab in the course
+    // Phase 2: Resolve exact live URLs from /home/assignments, then visit each assessment/lab
+    if (gradesUrl) {
+      await updateFullCourseState({
+        phase: 'quizzes',
+        message: 'Phase 2/2: Resolving live quiz & practical assignment links...',
+      });
+      const assignmentsReady = await navigateAndWaitForContent(activeTabId, gradesUrl).catch(
+        () => false
+      );
+      if (assignmentsReady) {
+        await sleep(1200);
+        const linkRes = await sendTabMessage(activeTabId, { action: 'getDomItemLinks' }).catch(
+          () => null
+        );
+        const liveLinks = linkRes?.links || {};
+        for (const q of quizzes) {
+          if (liveLinks[q.id]) {
+            q.url = liveLinks[q.id];
+          }
+        }
+      }
+    }
+
     await updateFullCourseState({
       phase: 'quizzes',
-      message: `Phase 2/2: Starting ${quizzes.length} quiz/lab item(s)...`,
+      quizzes,
+      message: `Phase 2/2: Starting ${quizzes.length} quiz/practical item(s)...`,
     });
 
     for (let i = 0; i < quizzes.length; i += 1) {
@@ -373,13 +396,16 @@ async function runFullCourseMode({ tabId, courseInput, autoSubmit = true }) {
 
 // ===== GEMINI AI HELPERS =====
 
-function buildQuizPrompt(questionsArray, courseContext) {
+function buildQuizPrompt(questionsArray, courseContext, instructionsContext) {
   const contextLine = courseContext?.courseSlug
     ? `Course context: "${courseContext.courseSlug}"\n`
     : '';
+  const instructionsBlock = instructionsContext
+    ? `\nASSIGNMENT / PAGE CONTEXT:\n${String(instructionsContext).slice(0, 3000)}\n`
+    : '';
 
-  return `You are an expert subject-matter assistant helping solve a Coursera assessment.
-${contextLine}Evaluate the JSON array of questions below and provide the exact answers.
+  return `You are an expert subject-matter assistant helping solve a Coursera quiz or practical assignment.
+${contextLine}${instructionsBlock}Evaluate the JSON array of questions/fields below and provide accurate, complete answers.
 
 INPUT QUESTIONS:
 ${JSON.stringify(questionsArray, null, 2)}
@@ -458,7 +484,7 @@ async function callGemini({ prompt, apiKey, model }) {
   return text;
 }
 
-async function getAIResponse(questionsArray, courseContext) {
+async function getAIResponse(questionsArray, courseContext, instructionsContext) {
   const storageData = await chrome.storage.local.get(['userApiKey', 'geminiModel']);
   const apiKey = storageData.userApiKey?.trim();
   const model = storageData.geminiModel?.trim() || DEFAULT_MODEL;
@@ -467,7 +493,7 @@ async function getAIResponse(questionsArray, courseContext) {
     throw new Error('Gemini API key is missing. Add it in the Settings tab first.');
   }
 
-  const prompt = buildQuizPrompt(questionsArray, courseContext);
+  const prompt = buildQuizPrompt(questionsArray, courseContext, instructionsContext);
   const rawText = await callGemini({ prompt, apiKey, model });
   return parseJsonArrayFromModel(rawText);
 }
@@ -504,7 +530,11 @@ async function testApiConnection(providedKey, providedModel) {
 
 chrome.runtime.onMessage.addListener((request, _sender, sendResponse) => {
   if (request.action === 'fetchAIExplanation') {
-    getAIResponse(request.questions || request.text, request.courseContext)
+    getAIResponse(
+      request.questions || request.text,
+      request.courseContext,
+      request.instructionsContext
+    )
       .then((result) => sendResponse({ result }))
       .catch((error) => sendResponse({ error: error.message || 'Failed to fetch AI response.' }));
     return true;

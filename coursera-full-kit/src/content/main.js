@@ -266,8 +266,14 @@
       return true;
     }
 
+    if (message.action === 'getDomItemLinks') {
+      sendResponse({ links: root.api?.getDomLinkObject() || {} });
+      return false;
+    }
+
     if (message.action === 'getSelection') {
-      const data = root.quiz?.scrapeAssessment() || [];
+      const raw = root.quiz?.scrapeAssessment() || [];
+      const data = raw.map(({ entryIndex, ...rest }) => rest);
       sendResponse({ data });
       return false;
     }

@@ -1,5 +1,5 @@
 /**
- * Coursera Full Kit — Quiz & Assignment Scraper, DOM Applicator, and Auto-Submitter
+ * Coursera Full Kit — Quiz & Practical Assignment Scraper, DOM Applicator, and Auto-Submitter
  */
 (function () {
   const root = (window.CourseraFullKit = window.CourseraFullKit || {});
@@ -18,52 +18,170 @@
     return rect.width > 0 && rect.height > 0;
   }
 
-  function findQuestionBlocks() {
-    const primary = Array.from(
-      document.querySelectorAll(
-        '.css-1erl2aq, .css-12u8wr5, [data-testid="part-Submission_RichTextQuestion"]'
+  function getMainScope() {
+    return document.querySelector('main, [role="main"]') || document.body;
+  }
+
+  function extractPageInstructions() {
+    const scope = getMainScope();
+    if (!scope) return '';
+    const viewerNodes = Array.from(
+      scope.querySelectorAll('[data-testid="assignment-instructions"], [data-testid="cml-viewer"]')
+    );
+    const combined = viewerNodes
+      .map((n) => n.innerText?.trim())
+      .filter(Boolean)
+      .join('\n\n');
+    const raw = combined || scope.innerText || '';
+    return raw.replace(/\s+\n/g, '\n').trim().slice(0, 3500);
+  }
+
+  async function ensureSubmissionTabOpen() {
+    const scope = getMainScope();
+    if (!scope) return false;
+
+    const tabs = Array.from(scope.querySelectorAll('[role="tab"], button, a'));
+    const mySubTab = tabs.find((el) => {
+      if (!isVisible(el)) return false;
+      const txt = normalizeText(el.innerText);
+      return txt === 'my submission' || txt === 'create submission' || txt === 'submission';
+    });
+
+    if (mySubTab && mySubTab.getAttribute('aria-selected') !== 'true') {
+      mySubTab.click();
+      await sleep(900);
+      return true;
+    }
+    return false;
+  }
+
+  function findOptionNodes(block) {
+    const rc = Array.from(block.querySelectorAll('.rc-Option'));
+    if (rc.length > 0) return rc;
+
+    const labels = Array.from(block.querySelectorAll('label, [role="radio"], [role="checkbox"]')).filter(
+      (el) => Boolean(el.querySelector('input[type="radio"], input[type="checkbox"]'))
+    );
+    return labels;
+  }
+
+  function inferFieldPrompt(field, block) {
+    if (block) {
+      const promptNode =
+        block.querySelector('[id^="prompt-"] [data-testid="cml-viewer"]') ||
+        block.querySelector('[id^="prompt-"]') ||
+        block.querySelector('legend, label, [data-testid="cml-viewer"], h2, h3, h4, p');
+      if (promptNode?.innerText?.trim()) return promptNode.innerText.trim();
+    }
+
+    if (field.id) {
+      const explicitLabel = document.querySelector(`label[for="${CSS.escape(field.id)}"]`);
+      if (explicitLabel?.innerText?.trim()) return explicitLabel.innerText.trim();
+    }
+
+    const parentLabel = field.closest('label');
+    if (parentLabel?.innerText?.trim()) return parentLabel.innerText.trim();
+
+    const aria = field.getAttribute('aria-label') || field.getAttribute('placeholder');
+    if (aria?.trim()) return aria.trim();
+
+    // Walk backward up to parent container to locate nearest prompt heading/paragraph
+    let cursor = field.parentElement;
+    for (let depth = 0; depth < 4 && cursor && cursor !== document.body; depth += 1) {
+      const heading = cursor.querySelector(
+        '[data-testid="cml-viewer"], legend, label, h2, h3, h4, p'
+      );
+      if (heading?.innerText?.trim()) return heading.innerText.trim();
+      cursor = cursor.parentElement;
+    }
+
+    return field.type === 'url'
+      ? 'Submission URL or link'
+      : 'Practical assignment response';
+  }
+
+  function findQuestionEntries() {
+    const scope = getMainScope();
+    if (!scope) return [];
+
+    // Tier 1: Standard Coursera question containers
+    const primaryBlocks = Array.from(
+      scope.querySelectorAll(
+        '.css-1erl2aq, .css-12u8wr5, [data-testid^="part-Submission_"]'
       )
     );
-    if (primary.length > 0) return primary;
+    if (primaryBlocks.length > 0) {
+      return primaryBlocks.map((block) => ({ block, directField: null }));
+    }
 
-    // Resilient fallback: walk up from prompt nodes if Coursera renames CSS classes
-    const prompts = document.querySelectorAll('[id^="prompt-"]');
+    // Tier 2: Structural prompt/radiogroup containers
     const seen = new Set();
-    const fallbackBlocks = [];
-
-    for (const prompt of prompts) {
+    const tier2 = [];
+    const anchors = scope.querySelectorAll('[id^="prompt-"], [role="radiogroup"]');
+    for (const anchor of anchors) {
       const container =
-        prompt.closest('[data-testid^="part-"]') ||
-        prompt.closest('[role="group"]') ||
-        prompt.parentElement?.parentElement;
+        anchor.closest('[data-testid^="part-"]') ||
+        anchor.closest('[role="group"]') ||
+        anchor.closest('fieldset') ||
+        anchor.parentElement?.parentElement;
       if (container && !seen.has(container)) {
         seen.add(container);
-        fallbackBlocks.push(container);
+        tier2.push({ block: container, directField: null });
       }
     }
-    return fallbackBlocks;
+    if (tier2.length > 0) return tier2;
+
+    // Tier 3: Practical assignment / peer submission form fallback
+    const rawFields = Array.from(
+      scope.querySelectorAll(
+        '[data-slate-editor="true"], [contenteditable="true"], textarea, input[type="text"], input[type="url"], input[type="number"], input:not([type])'
+      )
+    ).filter((el) => {
+      if (!isVisible(el)) return false;
+      if (el.closest('header, nav, [role="search"]')) return false;
+      if (el.getAttribute('role') === 'searchbox' || el.type === 'search') return false;
+      // Avoid nested contenteditable inside another contenteditable
+      if (el.parentElement?.closest('[contenteditable="true"]')) return false;
+      return true;
+    });
+
+    const entries = [];
+    const usedContainers = new Set();
+
+    for (const field of rawFields) {
+      const container =
+        field.closest('[data-testid^="part-"], fieldset, [role="group"]') || field.parentElement;
+      if (container && usedContainers.has(container)) continue;
+      if (container) usedContainers.add(container);
+      entries.push({ block: container || field, directField: field });
+    }
+
+    // Also include standalone fieldsets with radio/checkbox options
+    const optionGroups = Array.from(scope.querySelectorAll('fieldset')).filter((fs) => {
+      if (usedContainers.has(fs)) return false;
+      return findOptionNodes(fs).length > 0;
+    });
+    for (const fs of optionGroups) {
+      usedContainers.add(fs);
+      entries.push({ block: fs, directField: null });
+    }
+
+    return entries;
   }
 
   function scrapeAssessment() {
+    const entries = findQuestionEntries();
     const scraped = [];
-    const questionBlocks = findQuestionBlocks();
 
-    questionBlocks.forEach((block, index) => {
-      const promptNode =
-        block.querySelector('[id^="prompt-"] [data-testid="cml-viewer"]') ||
-        block.querySelector('[id^="prompt-"]');
-      if (!promptNode) return;
-
-      const questionText = promptNode.innerText.trim();
-      if (!questionText) return;
-
+    entries.forEach(({ block, directField }, index) => {
+      const optionNodes = findOptionNodes(block);
       const options = [];
       let questionType = 'unknown';
 
-      const optionNodes = block.querySelectorAll('.rc-Option');
       if (optionNodes.length > 0) {
         optionNodes.forEach((opt) => {
-          const textNode = opt.querySelector('[data-testid="cml-viewer"]') || opt.querySelector('label');
+          const textNode =
+            opt.querySelector('[data-testid="cml-viewer"]') || opt.querySelector('label') || opt;
           const inputNode = opt.querySelector('input');
 
           if (textNode && inputNode) {
@@ -74,20 +192,29 @@
           }
         });
       } else {
-        const slateEditor = block.querySelector('[data-slate-editor="true"]');
-        const standardInput = block.querySelector(
-          'input[type="text"], input:not([type="radio"]):not([type="checkbox"]), textarea'
-        );
+        const target =
+          directField ||
+          block.querySelector(
+            '[data-slate-editor="true"], [contenteditable="true"], textarea, input[type="text"], input[type="url"], input[type="number"], input:not([type="radio"]):not([type="checkbox"]):not([type="hidden"]):not([type="file"])'
+          );
 
-        if (slateEditor) {
-          questionType = 'essay';
-        } else if (standardInput) {
-          questionType = 'text_input';
+        if (target) {
+          if (target.hasAttribute('contenteditable') || target.tagName === 'TEXTAREA') {
+            questionType = 'essay';
+          } else {
+            questionType = 'text_input';
+          }
         }
       }
 
+      if (questionType === 'unknown') return;
+
+      const questionText = inferFieldPrompt(directField || block, block);
+      if (!questionText) return;
+
       scraped.push({
-        questionNumber: index + 1,
+        questionNumber: scraped.length + 1,
+        entryIndex: index,
         type: questionType,
         question: questionText,
         options,
@@ -112,38 +239,98 @@
     element.dispatchEvent(new Event('change', { bubbles: true }));
   }
 
-  function applyAnswersToDOM(correctAnswers) {
+  async function fillContentEditable(el, textToType) {
+    el.focus();
+    await sleep(80);
+
+    try {
+      const sel = window.getSelection();
+      const range = document.createRange();
+      range.selectNodeContents(el);
+      sel.removeAllRanges();
+      sel.addRange(range);
+    } catch (_) {
+      document.execCommand('selectAll', false, null);
+    }
+
+    const inserted = document.execCommand('insertText', false, textToType);
+    await sleep(80);
+
+    if (!inserted || !el.innerText.includes(textToType.slice(0, 12))) {
+      try {
+        el.dispatchEvent(
+          new InputEvent('beforeinput', {
+            inputType: 'insertText',
+            data: textToType,
+            bubbles: true,
+            cancelable: true,
+          })
+        );
+      } catch (_) {
+        // Ignore if InputEvent constructor differs
+      }
+      await sleep(60);
+    }
+
+    if (!el.innerText.includes(textToType.slice(0, 12))) {
+      try {
+        const dt = new DataTransfer();
+        dt.setData('text/plain', textToType);
+        el.dispatchEvent(
+          new ClipboardEvent('paste', {
+            clipboardData: dt,
+            bubbles: true,
+            cancelable: true,
+          })
+        );
+      } catch (_) {
+        el.textContent = textToType;
+      }
+    }
+
+    el.dispatchEvent(new Event('input', { bubbles: true }));
+    el.dispatchEvent(new Event('change', { bubbles: true }));
+  }
+
+  async function applyAnswersToDOM(correctAnswers, scrapedMeta) {
     if (!Array.isArray(correctAnswers)) return 0;
 
-    const questionBlocks = findQuestionBlocks();
+    const entries = findQuestionEntries();
     let appliedCount = 0;
 
-    questionBlocks.forEach((block, index) => {
-      const currentNumber = index + 1;
-      const answerData = correctAnswers.find((q) => q.questionNumber === currentNumber);
+    for (const answerData of correctAnswers) {
       if (
         !answerData ||
         !Array.isArray(answerData.correctOptions) ||
         answerData.correctOptions.length === 0
       ) {
-        return;
+        continue;
       }
 
-      const optionNodes = block.querySelectorAll('.rc-Option');
+      const meta = scrapedMeta?.find((q) => q.questionNumber === answerData.questionNumber);
+      const entryIdx = meta ? meta.entryIndex : answerData.questionNumber - 1;
+      const entry = entries[entryIdx];
+      if (!entry) continue;
+
+      const { block, directField } = entry;
+      const optionNodes = findOptionNodes(block);
+
       if (optionNodes.length > 0) {
         const exactTargets = new Set(answerData.correctOptions.map((s) => String(s).trim()));
         const normalizedTargets = new Set(answerData.correctOptions.map(normalizeText));
 
         let matchedAnyExact = false;
         optionNodes.forEach((opt) => {
-          const textNode = opt.querySelector('[data-testid="cml-viewer"]') || opt.querySelector('label');
+          const textNode =
+            opt.querySelector('[data-testid="cml-viewer"]') || opt.querySelector('label') || opt;
           if (textNode && exactTargets.has(textNode.innerText.trim())) {
             matchedAnyExact = true;
           }
         });
 
         optionNodes.forEach((opt) => {
-          const textNode = opt.querySelector('[data-testid="cml-viewer"]') || opt.querySelector('label');
+          const textNode =
+            opt.querySelector('[data-testid="cml-viewer"]') || opt.querySelector('label') || opt;
           const inputNode = opt.querySelector('input');
           if (!textNode || !inputNode) return;
 
@@ -160,46 +347,47 @@
           }
         });
       } else {
-        const textInputNode = block.querySelector(
-          'input[type="text"], input:not([type="radio"]):not([type="checkbox"]), textarea, [data-slate-editor="true"]'
-        );
-        if (!textInputNode) return;
+        const textInputNode =
+          directField ||
+          block.querySelector(
+            '[data-slate-editor="true"], [contenteditable="true"], textarea, input[type="text"], input[type="url"], input[type="number"], input:not([type="radio"]):not([type="checkbox"]):not([type="hidden"]):not([type="file"])'
+          );
+        if (!textInputNode) continue;
 
         const textToType = String(answerData.correctOptions[0]);
         if (textInputNode.hasAttribute('contenteditable')) {
-          textInputNode.focus();
-          setTimeout(() => {
-            document.execCommand('selectAll', false, null);
-            document.execCommand('insertText', false, textToType);
-          }, 50);
+          await fillContentEditable(textInputNode, textToType);
           appliedCount += 1;
         } else {
           setNativeInputValue(textInputNode, textToType);
           appliedCount += 1;
         }
       }
-    });
+    }
 
     return appliedCount;
   }
 
   function findStartButton() {
-    const scope = document.querySelector('main, [role="main"]') || document.body;
+    const scope = getMainScope();
     if (!scope) return null;
 
     const testIdBtn = scope.querySelector(
-      '[data-testid="start-attempt-button"], [data-testid="resume-attempt-button"], [data-testid="retry-attempt-button"]'
+      '[data-testid="start-attempt-button"], [data-testid="resume-attempt-button"], [data-testid="retry-attempt-button"], [data-testid="create-submission-button"]'
     );
     if (isVisible(testIdBtn)) return testIdBtn;
 
     const candidates = Array.from(scope.querySelectorAll('button, a[role="button"]'));
     const startPatterns = [
-      /^start\s*(assignment|quiz|exam|assessment)?$/i,
-      /^resume(\s*(assignment|quiz|exam))?$/i,
+      /^start(\s*(assignment|quiz|exam|assessment|practice))?$/i,
+      /^resume(\s*(assignment|quiz|exam|submission))?$/i,
       /^try\s*again$/i,
       /^retake(\s*(assignment|quiz|exam))?$/i,
+      /^create\s*submission$/i,
+      /^edit\s*submission$/i,
       /^open\s*assessment$/i,
-      /^continue$/i,
+      /^attempt$/i,
+      /^continue(\s*(assignment|submission))?$/i,
     ];
 
     return (
@@ -211,30 +399,8 @@
     );
   }
 
-  function checkHonorCodeBoxes() {
-    const checkboxes = Array.from(document.querySelectorAll('input[type="checkbox"]'));
-    let checkedAny = false;
-
-    for (const cb of checkboxes) {
-      if (cb.closest('.rc-Option')) continue; // Never touch quiz answer checkboxes
-      if (cb.checked) continue;
-
-      const labelText = normalizeText(
-        cb.closest('label')?.innerText || cb.parentElement?.innerText || cb.getAttribute('aria-label')
-      );
-      if (
-        /honor|agree|understand|own work|acknowledge|terms|attest/.test(labelText) ||
-        cb.closest('[data-testid*="honor"], [data-testid*="agreement"]')
-      ) {
-        cb.click();
-        checkedAny = true;
-      }
-    }
-    return checkedAny;
-  }
-
   function findMarkCompleteButton() {
-    const scope = document.querySelector('main, [role="main"]') || document.body;
+    const scope = getMainScope();
     if (!scope) return null;
 
     const testIdBtn = scope.querySelector('[data-testid="mark-complete-button"]');
@@ -251,7 +417,7 @@
   }
 
   function detectExternalLabOrUpload() {
-    const scope = document.querySelector('main, [role="main"]') || document.body;
+    const scope = getMainScope();
     if (!scope) return null;
 
     if (scope.querySelector('input[type="file"]')) {
@@ -268,7 +434,29 @@
     return null;
   }
 
-  function findSubmitButton(scope = document) {
+  function checkHonorCodeBoxes() {
+    const checkboxes = Array.from(document.querySelectorAll('input[type="checkbox"]'));
+    let checkedAny = false;
+
+    for (const cb of checkboxes) {
+      if (cb.closest('.rc-Option')) continue;
+      if (cb.checked) continue;
+
+      const labelText = normalizeText(
+        cb.closest('label')?.innerText || cb.parentElement?.innerText || cb.getAttribute('aria-label')
+      );
+      if (
+        /honor|agree|understand|own work|acknowledge|terms|attest/.test(labelText) ||
+        cb.closest('[data-testid*="honor"], [data-testid*="agreement"]')
+      ) {
+        cb.click();
+        checkedAny = true;
+      }
+    }
+    return checkedAny;
+  }
+
+  function findSubmitButton(scope = document, { allowPreview = false } = {}) {
     const testIdMatch = scope.querySelector(
       '[data-testid="submit-button"], [data-testid="assignment-submit-button"]'
     );
@@ -277,10 +465,14 @@
     const buttons = Array.from(scope.querySelectorAll('button'));
     const submitPatterns = [
       /^submit$/i,
-      /^submit\s*(assignment|quiz|exam|answers)$/i,
+      /^submit\s*(assignment|quiz|exam|answers|for\s*review)$/i,
+      /^review\s*and\s*submit$/i,
       /^yes,\s*submit$/i,
       /^confirm(\s*submit)?$/i,
     ];
+    if (allowPreview) {
+      submitPatterns.push(/^preview$/i);
+    }
 
     return (
       buttons.find((btn) => {
@@ -298,9 +490,9 @@
     let seenLabCount = 0;
 
     while (Date.now() - start < timeoutMs) {
-      const blocks = findQuestionBlocks();
-      if (blocks.length > 0) {
-        return { state: 'questions', count: blocks.length };
+      const scraped = scrapeAssessment();
+      if (scraped.length > 0) {
+        return { state: 'questions', count: scraped.length };
       }
 
       const markBtn = findMarkCompleteButton();
@@ -339,10 +531,10 @@
     return { state: 'none' };
   }
 
-  function requestAI(questions, courseContext) {
+  function requestAI(questions, courseContext, instructionsContext) {
     return new Promise((resolve, reject) => {
       chrome.runtime.sendMessage(
-        { action: 'fetchAIExplanation', questions, courseContext },
+        { action: 'fetchAIExplanation', questions, courseContext, instructionsContext },
         (aiResponse) => {
           if (chrome.runtime.lastError) {
             reject(new Error(chrome.runtime.lastError.message || 'Background worker error.'));
@@ -366,19 +558,29 @@
     checkHonorCodeBoxes();
     await sleep(300);
 
-    const submitBtn = findSubmitButton(document.querySelector('main, [role="main"]') || document);
+    let submitBtn = findSubmitButton(getMainScope(), { allowPreview: true });
     if (!submitBtn) {
       return { submitted: false, reason: 'Submit button not found on page.' };
     }
 
+    const wasPreview = /^preview$/i.test(normalizeText(submitBtn.innerText));
     submitBtn.click();
-    await sleep(750);
+    await sleep(900);
 
-    // Handle Coursera's confirmation dialog if one appears
+    if (wasPreview) {
+      checkHonorCodeBoxes();
+      await sleep(250);
+      const nextSubmit = findSubmitButton(document);
+      if (nextSubmit) {
+        nextSubmit.click();
+        await sleep(900);
+      }
+    }
+
     const dialog = document.querySelector('[role="dialog"]');
     if (dialog) {
       checkHonorCodeBoxes();
-      await sleep(200);
+      await sleep(250);
       const confirmBtn = findSubmitButton(dialog);
       if (confirmBtn) {
         confirmBtn.click();
@@ -391,32 +593,39 @@
     return { submitted: true };
   }
 
-  async function solveCurrentQuiz(courseContext, { autoSubmit = false } = {}) {
+  async function solveCurrentQuiz(
+    courseContext,
+    { autoSubmit = false, instructionsContext = '' } = {}
+  ) {
+    await ensureSubmissionTabOpen();
+    const fullInstructions = instructionsContext || extractPageInstructions();
+
     const questions = scrapeAssessment();
     if (!questions || questions.length === 0) {
-      root.banner?.show('No quiz questions detected on this page.', 'error', 4500);
+      root.banner?.show('No quiz or assignment fields detected on this page.', 'error', 4500);
       return {
         success: false,
-        error: 'No questions found. Open an active quiz or assignment attempt.',
+        error: 'No questions or input fields found. Open an active quiz or submission tab.',
       };
     }
 
-    root.banner?.show(`Analyzing ${questions.length} question(s) with Gemini AI...`, 'info');
+    root.banner?.show(`Analyzing ${questions.length} item(s) with Gemini AI...`, 'info');
 
     try {
-      const answers = await requestAI(questions, courseContext);
-      const applied = applyAnswersToDOM(answers);
+      const apiQuestions = questions.map(({ entryIndex, ...rest }) => rest);
+      const answers = await requestAI(apiQuestions, courseContext, fullInstructions);
+      const applied = await applyAnswersToDOM(answers, questions);
       await sleep(500);
 
       if (autoSubmit) {
-        root.banner?.show(`Submitting ${questions.length} answered question(s)...`, 'info');
+        root.banner?.show(`Submitting ${questions.length} answered item(s)...`, 'info');
         const submitRes = await submitQuizAttempt();
         if (submitRes.submitted) {
-          root.banner?.show(`Solved & submitted ${questions.length} question(s)!`, 'success', 4500);
+          root.banner?.show(`Solved & submitted ${questions.length} item(s)!`, 'success', 4500);
           return { success: true, submitted: true, count: questions.length, applied, answers };
         }
         root.banner?.show(
-          `Filled ${questions.length} question(s) (${submitRes.reason})`,
+          `Filled ${questions.length} item(s) (${submitRes.reason})`,
           'warning',
           5000
         );
@@ -430,7 +639,7 @@
         };
       }
 
-      root.banner?.show(`Applied answers for ${questions.length} question(s)!`, 'success', 4500);
+      root.banner?.show(`Applied answers for ${questions.length} item(s)!`, 'success', 4500);
       return { success: true, submitted: false, count: questions.length, applied, answers };
     } catch (err) {
       root.banner?.show(err.message, 'error', 5500);
@@ -439,7 +648,10 @@
   }
 
   async function processQuizForFullCourse({ autoSubmit = true, courseContext } = {}) {
-    root.banner?.show('Full Course Mode: Waiting for assessment to load...', 'info');
+    root.banner?.show('Full Course Mode: Loading assessment / practical item...', 'info');
+    const instructionsBeforeTab = extractPageInstructions();
+
+    await ensureSubmissionTabOpen();
     let ready = await waitForQuestionsOrCover(12000);
 
     if (ready.state === 'mark_complete' && ready.btn) {
@@ -458,6 +670,7 @@
       checkHonorCodeBoxes();
       ready.startBtn.click();
       await sleep(1200);
+      await ensureSubmissionTabOpen();
       ready = await waitForQuestionsOrCover(10000);
     }
 
@@ -474,13 +687,16 @@
     if (ready.state !== 'questions') {
       return {
         status: 'skipped',
-        reason: 'No solvable quiz questions found (locked, peer/programming, or already graded).',
+        reason: 'No solvable fields found (locked, already passed, or external lab).',
       };
     }
 
-    const res = await solveCurrentQuiz(courseContext, { autoSubmit });
+    const res = await solveCurrentQuiz(courseContext, {
+      autoSubmit,
+      instructionsContext: instructionsBeforeTab,
+    });
     if (!res.success) {
-      return { status: 'error', reason: res.error || 'Failed to solve quiz.' };
+      return { status: 'error', reason: res.error || 'Failed to solve assessment.' };
     }
 
     return {

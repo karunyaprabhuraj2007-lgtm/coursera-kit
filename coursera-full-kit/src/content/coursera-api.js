@@ -57,7 +57,7 @@
   function getCourseContext() {
     const url = window.location.href;
     const itemMatch = url.match(
-      /\/learn\/([^/?#]+)\/(lecture|supplement|quiz|exam|programming|assignment-submission|peer|ungradedLab|discussionPrompt)\/([^/?#]+)/
+      /\/learn\/([^/?#]+)\/(?!home(?:\/|$|\?|#))([^/?#]+)\/([^/?#]+)/
     );
     if (itemMatch) {
       return {
@@ -407,6 +407,10 @@
         ? 'programming'
         : lower.includes('peer')
         ? 'peer'
+        : lower.includes('staffgraded') || lower.includes('ungradedassignment')
+        ? 'assignment-submission'
+        : lower.includes('lti')
+        ? 'ungradedLab'
         : 'quiz';
       return { typeName: rawType, category: 'assessment', route };
     }
@@ -419,12 +423,20 @@
     const links = document.querySelectorAll('a[href*="/learn/"]');
     for (const a of links) {
       const href = a.getAttribute('href') || '';
-      const match = href.match(/\/learn\/[^/]+\/[^/]+\/([^/?#]+)/);
+      const match = href.match(/\/learn\/[^/]+\/(?!home(?:\/|$|\?|#))[^/]+\/([^/?#]+)/);
       if (match?.[1]) {
         map.set(match[1], href.startsWith('http') ? href : `${BASE}${href}`);
       }
     }
     return map;
+  }
+
+  function getDomLinkObject() {
+    const obj = {};
+    for (const [id, url] of buildDomLinkMap().entries()) {
+      obj[id] = url;
+    }
+    return obj;
   }
 
   async function getCourseSyllabus(courseSlug) {
@@ -636,6 +648,7 @@
     getCourseId,
     getUserId,
     getCourseSyllabus,
+    getDomLinkObject,
     markCurrentItemCompleted,
     markAllItemsCompleted,
   };
