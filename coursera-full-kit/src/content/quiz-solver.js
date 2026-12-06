@@ -930,10 +930,16 @@
     });
   }
 
-  function requestAI(questions, courseContext, instructionsContext) {
+  function requestAI(questions, courseContext, instructionsContext, bypassCache = false) {
     return new Promise((resolve, reject) => {
       chrome.runtime.sendMessage(
-        { action: 'fetchAIExplanation', questions, courseContext, instructionsContext },
+        {
+          action: 'fetchAIExplanation',
+          questions,
+          courseContext,
+          instructionsContext,
+          bypassCache: Boolean(bypassCache),
+        },
         (aiResponse) => {
           if (chrome.runtime.lastError) {
             reject(new Error(chrome.runtime.lastError.message || 'Background worker error.'));
@@ -961,9 +967,212 @@
     });
   }
 
+  function findRetryButton(scope = getMainScope() || document) {
+    const candidates = Array.from(scope.querySelectorAll('button, a, [role="button"]'));
+    return (
+      candidates.find((btn) => {
+        if (!isVisible(btn)) return false;
+        if (btn.closest('header, nav, aside, [role="navigation"], [role="search"], #cfk-nokey-overlay')) {
+          return false;
+        }
+        if (btn.disabled || btn.getAttribute('aria-disabled') === 'true') return false;
+        const txt = normalizeText(btn.innerText || btn.getAttribute('aria-label'));
+        return /^(try\s*again|retake(\s*(assignment|quiz|exam|assessment))?|retry)$/i.test(txt);
+      }) || null
+    );
+  }
+
+  function checkSubmissionOutcome(initialUrl) {
+    const scope = getMainScope() || document.body;
+    const scopeText = normalizeText(scope?.innerText || '');
+    const href = window.location.href;
+    const dialog = document.querySelector('[role="dialog"]');
+    const activeSubmit = findSubmitButton(scope) || findSubmitButton(document);
+    const activeSubmitDisabled = Boolean(
+      activeSubmit && (activeSubmit.disabled || activeSubmit.getAttribute('aria-disabled') === 'true')
+    );
+    const retryBtn = findRetryButton(scope);
+
+    // 1. Validation warning blocking submission
+    const validationMatch = scopeText.match(
+      /(please answer all|answer all required|you must agree|check the honor code|select at least one|required question)/i
+    );
+
+    const startBtn = findStartButton();
+
+    // 2. Explicit failure / did not pass (when no active unanswered form submit remains)
+    const failedMatch = scopeText.match(
+      /(you didn['’]?t pass|did not pass|not passed|try again to pass|keep trying|your grade:\s*[0-5]?\d%|score:\s*[0-5]?\d%)/i
+    );
+    if (failedMatch && !activeSubmit) {
+      return {
+        settled: true,
+        confirmed: false,
+        passed: false,
+        failed: true,
+        canRetry: Boolean(retryBtn),
+        retryBtn,
+        message: 'Assignment graded below passing threshold.',
+      };
+    }
+
+    // 3. Explicit pass or completed badge
+    const passedBadge = Boolean(
+      scope?.querySelector('[data-testid*="pass" i]:not([data-testid*="not-pass" i])')
+    );
+    const passedMatch = scopeText.match(
+      /\b(you passed|congratulations!?\s*you passed|assignment passed|quiz passed)\b/i
+    );
+    const highGradeMatch = scopeText.match(/\b(grade\s*(received)?|score)\s*:?\s*(8\d|9\d|100)%/i);
+    if (
+      (isPageAlreadyCompleted() || passedBadge || passedMatch || highGradeMatch) &&
+      !activeSubmit &&
+      !dialog &&
+      (!startBtn || isPageAlreadyCompleted())
+    ) {
+      const pctMatch = scopeText.match(/\b(\d{1,3})%/);
+      return {
+        settled: true,
+        confirmed: true,
+        passed: true,
+        status: 'passed',
+        message: pctMatch ? `Passed (${pctMatch[1]}%)` : 'Passed & confirmed.',
+      };
+    }
+
+    // 4. Explicit submission received / feedback view without remaining active submit
+    const urlChangedToResult =
+      href !== initialUrl &&
+      /\/(view-feedback|feedback|submission|attempt-result|grades)(\/|\?|$)/i.test(href);
+    const submittedTextMatch = scopeText.match(
+      /\b(submission received|your submission has been received|assignment submitted|successfully submitted|thank you for submitting|waiting for grade|your grade is pending|being graded)\b/i
+    );
+    const hasNextItemCta = Array.from(scope?.querySelectorAll('button, a, [role="button"]') || []).some(
+      (el) => isVisible(el) && /^(go to next item|next item|continue)$/i.test(normalizeText(el.innerText))
+    );
+
+    if (
+      !activeSubmit &&
+      !dialog &&
+      !startBtn &&
+      (urlChangedToResult ||
+        (submittedTextMatch && (hasNextItemCta || !findStrictQuestionEntries().length)))
+    ) {
+      return {
+        settled: true,
+        confirmed: true,
+        passed: false,
+        status: 'submitted',
+        message: 'Submission confirmed by Coursera.',
+      };
+    }
+
+    return {
+      settled: false,
+      hasDialog: Boolean(dialog),
+      hasActiveSubmit: Boolean(activeSubmit),
+      activeSubmitDisabled,
+      validationError: validationMatch ? validationMatch[1] : null,
+      busy:
+        activeSubmitDisabled ||
+        /\b(submitting|grading|saving|loading)\b/i.test(
+          normalizeText(activeSubmit?.innerText || '')
+        ),
+    };
+  }
+
+  async function waitForSubmissionOrPass({ initialUrl, timeoutMs = 25000 } = {}) {
+    const start = Date.now();
+    let clickedConfirm = false;
+    let retriedSubmit = false;
+
+    root.banner?.show('Waiting for submission / pass confirmation...', 'info');
+
+    while (Date.now() - start < timeoutMs) {
+      await sleep(550);
+
+      // Handle any confirmation modal or Honor Code dialog that opened after Submit
+      const dialog = document.querySelector('[role="dialog"]');
+      if (dialog) {
+        checkHonorCodeBoxes();
+        await sleep(250);
+        const confirmBtn =
+          findSubmitButton(dialog) ||
+          Array.from(dialog.querySelectorAll('button, a[role="button"]')).find(
+            (b) =>
+              isVisible(b) &&
+              /^(yes,?\s*submit|submit|confirm|agree|continue|ok)$/i.test(
+                normalizeText(b.innerText)
+              )
+          );
+        if (confirmBtn && !confirmBtn.disabled && !clickedConfirm) {
+          clickedConfirm = true;
+          confirmBtn.click();
+          await sleep(1000);
+          continue;
+        }
+      }
+
+      const outcome = checkSubmissionOutcome(initialUrl);
+      if (outcome.settled) {
+        return outcome;
+      }
+
+      // If Submit button is still enabled on page after 4s with no validation error, try clicking it once more
+      if (
+        !retriedSubmit &&
+        Date.now() - start > 4000 &&
+        outcome.hasActiveSubmit &&
+        !outcome.activeSubmitDisabled &&
+        !outcome.busy &&
+        !outcome.validationError
+      ) {
+        retriedSubmit = true;
+        checkHonorCodeBoxes();
+        await sleep(200);
+        const btn = findSubmitButton(getMainScope()) || findSubmitButton(document);
+        if (btn && !btn.disabled) {
+          btn.scrollIntoView({ block: 'center' });
+          btn.click();
+          await sleep(900);
+        }
+      }
+    }
+
+    const finalState = checkSubmissionOutcome(initialUrl);
+    if (finalState.settled) return finalState;
+
+    return {
+      settled: false,
+      confirmed: false,
+      passed: false,
+      reason:
+        finalState.validationError ||
+        (finalState.hasActiveSubmit
+          ? 'Submit button is still pending (required field or Honor Code unchecked).'
+          : 'Timed out waiting for Coursera pass/submit confirmation.'),
+    };
+  }
+
+  async function waitForMarkCompleteConfirmation(timeoutMs = 12000) {
+    const initialUrl = window.location.href;
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+      await sleep(500);
+      if (isPageAlreadyCompleted()) return true;
+      if (window.location.href !== initialUrl) return true;
+      if (!findMarkCompleteButton() && !findStartButton()) {
+        const outcome = checkSubmissionOutcome(initialUrl);
+        if (outcome.confirmed) return true;
+      }
+    }
+    return isPageAlreadyCompleted() || window.location.href !== initialUrl;
+  }
+
   async function submitQuizAttempt() {
+    const initialUrl = window.location.href;
     let submitBtn = null;
-    const deadline = Date.now() + 3500;
+    const deadline = Date.now() + 4500;
 
     while (Date.now() < deadline) {
       checkHonorCodeBoxes();
@@ -986,7 +1195,7 @@
 
     if (wasPreview) {
       checkHonorCodeBoxes();
-      await sleep(300);
+      await sleep(350);
       const nextSubmit = findSubmitButton(document);
       if (nextSubmit) {
         nextSubmit.scrollIntoView({ block: 'center' });
@@ -995,25 +1204,33 @@
       }
     }
 
-    const dialog = document.querySelector('[role="dialog"]');
-    if (dialog) {
-      checkHonorCodeBoxes();
-      await sleep(300);
-      const confirmBtn = findSubmitButton(dialog) || findSubmitButton(document);
-      if (confirmBtn && confirmBtn !== submitBtn) {
-        confirmBtn.click();
-        await sleep(1800);
-      }
-    } else {
-      await sleep(1500);
+    const verification = await waitForSubmissionOrPass({ initialUrl, timeoutMs: 25000 });
+    if (verification.confirmed) {
+      return {
+        submitted: true,
+        passed: Boolean(verification.passed),
+        status: verification.status || 'submitted',
+        detail: verification.message,
+      };
     }
 
-    return { submitted: true };
+    return {
+      submitted: false,
+      failed: Boolean(verification.failed),
+      canRetry: Boolean(verification.canRetry),
+      retryBtn: verification.retryBtn || null,
+      reason: verification.reason || verification.message || 'Submission not confirmed.',
+    };
   }
 
   async function solveCurrentQuiz(
     courseContext,
-    { autoSubmit = false, instructionsContext = '', openCoverIfNeeded = true } = {}
+    {
+      autoSubmit = false,
+      instructionsContext = '',
+      openCoverIfNeeded = true,
+      bypassCache = false,
+    } = {}
   ) {
     const preInstructions = instructionsContext || extractPageInstructions();
     await ensureSubmissionTabOpen();
@@ -1059,7 +1276,7 @@
 
     try {
       const apiQuestions = questions.map(({ entryIndex, ...rest }) => rest);
-      const aiRes = await requestAI(apiQuestions, courseContext, fullInstructions);
+      const aiRes = await requestAI(apiQuestions, courseContext, fullInstructions, bypassCache);
 
       let answers = aiRes.answers;
       if (aiRes.needManualPaste) {
@@ -1082,17 +1299,33 @@
         root.banner?.show(`Submitting ${questions.length} answered item(s)...`, 'info');
         const submitRes = await submitQuizAttempt();
         if (submitRes.submitted) {
-          root.banner?.show(`Solved & submitted ${questions.length} item(s)!`, 'success', 4500);
-          return { success: true, submitted: true, count: questions.length, applied, answers };
+          root.banner?.show(
+            submitRes.detail || `Solved & confirmed ${questions.length} item(s)!`,
+            'success',
+            4500
+          );
+          return {
+            success: true,
+            submitted: true,
+            passed: Boolean(submitRes.passed),
+            status: submitRes.status || 'submitted',
+            detail: submitRes.detail,
+            count: questions.length,
+            applied,
+            answers,
+          };
         }
         root.banner?.show(
-          `Filled ${questions.length} item(s) (${submitRes.reason})`,
-          'warning',
+          `Not confirmed (${submitRes.reason})`,
+          submitRes.failed ? 'error' : 'warning',
           5000
         );
         return {
           success: true,
           submitted: false,
+          failed: Boolean(submitRes.failed),
+          canRetry: Boolean(submitRes.canRetry),
+          retryBtn: submitRes.retryBtn || null,
           warning: submitRes.reason,
           count: questions.length,
           applied,
@@ -1113,7 +1346,7 @@
     const instructionsBeforeTab = extractPageInstructions();
 
     if (isPageAlreadyCompleted()) {
-      return { status: 'submitted', questionsCount: 0, warning: 'Already completed.' };
+      return { status: 'passed', questionsCount: 0, warning: 'Already completed / passed.' };
     }
 
     await ensureSubmissionTabOpen();
@@ -1121,9 +1354,16 @@
 
     if (ready.state === 'mark_complete' && ready.btn) {
       root.banner?.show('Full Course Mode: Marking practical/lab item complete...', 'info');
-      ready.btn.click();
-      await sleep(1200);
-      return { status: 'submitted', questionsCount: 0, warning: 'Marked complete via button.' };
+      clickElement(ready.btn);
+      const confirmed = await waitForMarkCompleteConfirmation(12000);
+      if (confirmed) {
+        return { status: 'submitted', questionsCount: 0, warning: 'Marked complete & verified.' };
+      }
+      const apiRes = await root.api.markCurrentItemCompleted();
+      if (apiRes?.success) {
+        return { status: 'submitted', questionsCount: 0, warning: 'Marked complete via API.' };
+      }
+      return { status: 'filled', questionsCount: 0, warning: 'Mark as complete was not confirmed.' };
     }
 
     if (ready.state === 'cover' && ready.startBtn) {
@@ -1144,9 +1384,16 @@
     }
 
     if (ready.state === 'mark_complete' && ready.btn) {
-      ready.btn.click();
-      await sleep(1200);
-      return { status: 'submitted', questionsCount: 0 };
+      clickElement(ready.btn);
+      const confirmed = await waitForMarkCompleteConfirmation(12000);
+      if (confirmed) {
+        return { status: 'submitted', questionsCount: 0, warning: 'Marked complete & verified.' };
+      }
+      const apiRes = await root.api.markCurrentItemCompleted();
+      if (apiRes?.success) {
+        return { status: 'submitted', questionsCount: 0, warning: 'Marked complete via API.' };
+      }
+      return { status: 'filled', questionsCount: 0, warning: 'Mark as complete was not confirmed.' };
     }
 
     if (ready.state === 'manual_lab' || ready.state === 'none') {
@@ -1203,10 +1450,31 @@
       };
     }
 
-    const res = await solveCurrentQuiz(courseContext, {
+    let res = await solveCurrentQuiz(courseContext, {
       autoSubmit,
       instructionsContext: instructionsBeforeTab,
+      openCoverIfNeeded: false,
+      bypassCache: false,
     });
+
+    // If graded below pass and a Retry / Try again button is available, clear wrong cache via bypassCache for 1 retake
+    if (res.success && !res.submitted && res.failed && res.canRetry && res.retryBtn && autoSubmit) {
+      root.banner?.show('Assessment did not pass — retrying once with fresh AI answers...', 'warning');
+      clickElement(res.retryBtn);
+      await sleep(1500);
+      await handlePreStartDialog();
+      await ensureSubmissionTabOpen();
+      const retryReady = await waitForQuestionsOrCover(12000);
+      if (retryReady.state === 'questions') {
+        res = await solveCurrentQuiz(courseContext, {
+          autoSubmit,
+          instructionsContext: instructionsBeforeTab,
+          openCoverIfNeeded: false,
+          bypassCache: true,
+        });
+      }
+    }
+
     if (!res.success) {
       if (res.skipped) {
         return { status: 'skipped', reason: res.error || 'Skipped.' };
@@ -1214,10 +1482,18 @@
       return { status: 'error', reason: res.error || 'Failed to solve assessment.' };
     }
 
+    if (res.submitted) {
+      return {
+        status: res.passed ? 'passed' : 'submitted',
+        questionsCount: res.count,
+        warning: res.detail || res.warning || null,
+      };
+    }
+
     return {
-      status: res.submitted ? 'submitted' : 'filled',
+      status: res.failed ? 'failed' : 'filled',
       questionsCount: res.count,
-      warning: res.warning || null,
+      warning: res.warning || 'Assignment was not confirmed passed or submitted.',
     };
   }
 

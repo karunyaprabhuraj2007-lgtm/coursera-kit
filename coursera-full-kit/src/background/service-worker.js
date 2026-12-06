@@ -475,11 +475,38 @@ async function runFullCourseMode({ tabId, courseInput, autoSubmit = true, quizze
         void chrome.runtime.lastError;
       });
 
-      await sleep(1400);
+      const isConfirmedDone =
+        outcome.status === 'passed' ||
+        outcome.status === 'submitted' ||
+        outcome.status === 'skipped';
+
+      if (!isConfirmedDone) {
+        const pauseMsg = `Paused at ${i + 1}/${quizzes.length} ("${quiz.name}"): ${
+          outcome.reason || 'Assignment not yet passed or submitted.'
+        }`;
+        await updateFullCourseState({
+          running: false,
+          phase: 'paused',
+          quizIndex: i,
+          message: pauseMsg,
+        });
+        await sendTabMessage(activeTabId, {
+          action: 'showBanner',
+          text: `${pauseMsg} Complete/submit it, then restart to continue.`,
+          type: 'warning',
+          autoHideMs: 9000,
+        }).catch(() => {});
+        return;
+      }
+
+      await updateFullCourseState({
+        message: `Confirmed (${outcome.status}): ${quiz.name} — moving to next...`,
+      });
+      await sleep(1800);
     }
 
     const solvedCount = fullCourseState.results.filter(
-      (r) => r.status === 'submitted' || r.status === 'filled'
+      (r) => r.status === 'passed' || r.status === 'submitted'
     ).length;
     const skippedCount = fullCourseState.results.filter((r) => r.status === 'skipped').length;
     const finalMsg = `Full Course Complete! Media: ${mediaCompleted}/${mediaTotal} · Assessments/Labs: ${solvedCount}/${quizzes.length}${
@@ -1054,10 +1081,17 @@ async function solveViaBackupCascade({ cfg, prompt, errors }) {
   return null;
 }
 
-async function getAIResponse(questionsArray, courseContext, instructionsContext) {
-  const { cached, missing } = await lookupCachedAnswers(questionsArray);
-  if (missing.length === 0) {
-    return { answers: cached };
+async function getAIResponse(questionsArray, courseContext, instructionsContext, bypassCache = false) {
+  let cached = new Array(questionsArray.length).fill(undefined);
+  let missing = questionsArray.map((question, idx) => ({ idx, question }));
+
+  if (!bypassCache) {
+    const cacheRes = await lookupCachedAnswers(questionsArray);
+    cached = cacheRes.cached;
+    missing = cacheRes.missing;
+    if (missing.length === 0) {
+      return { answers: cached };
+    }
   }
 
   const cfg = await resolveAIConfig();
@@ -1300,7 +1334,8 @@ chrome.runtime.onMessage.addListener((request, _sender, sendResponse) => {
     getAIResponse(
       request.questions || request.text,
       request.courseContext,
-      request.instructionsContext
+      request.instructionsContext,
+      Boolean(request.bypassCache)
     )
       .then((res) => {
         if (res?.needManualPaste) {

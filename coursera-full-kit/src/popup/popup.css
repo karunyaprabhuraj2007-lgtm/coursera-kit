@@ -432,15 +432,17 @@ select:focus {
   flex-shrink: 0;
 }
 
-.fc-badge.submitted,
-.fc-badge.filled {
+.fc-badge.passed,
+.fc-badge.submitted {
   color: #6ee7b7;
 }
 
+.fc-badge.filled,
 .fc-badge.skipped {
   color: #fbbf24;
 }
 
+.fc-badge.failed,
 .fc-badge.error {
   color: #fca5a5;
 }

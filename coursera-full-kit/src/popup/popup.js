@@ -172,7 +172,7 @@ function updateFullCourseUI(state) {
       badge.textContent = r.status || 'error';
       right.appendChild(badge);
 
-      if ((r.status === 'skipped' || r.status === 'error') && r.url) {
+      if ((r.status === 'skipped' || r.status === 'error' || r.status === 'failed' || r.status === 'filled') && r.url) {
         const openBtn = document.createElement('button');
         openBtn.className = 'btn btn-outline btn-sm';
         openBtn.style.height = '20px';
@@ -187,7 +187,7 @@ function updateFullCourseUI(state) {
       top.appendChild(right);
       row.appendChild(top);
 
-      if (r.reason && (r.status === 'skipped' || r.status === 'error')) {
+      if (r.reason && (r.status === 'skipped' || r.status === 'error' || r.status === 'failed' || r.status === 'filled')) {
         const reasonEl = document.createElement('div');
         reasonEl.style.fontSize = '10px';
         reasonEl.style.color = '#94a3b8';
@@ -894,6 +894,8 @@ chrome.runtime.onMessage.addListener((message) => {
     updateFullCourseUI(message.state);
     if (message.state.phase === 'done') {
       showAlert('success', message.state.message);
+    } else if (message.state.phase === 'paused') {
+      showAlert('warning', message.state.message);
     } else if (message.state.phase === 'stopped') {
       showAlert('info', message.state.message);
     } else if (message.state.phase === 'error') {
