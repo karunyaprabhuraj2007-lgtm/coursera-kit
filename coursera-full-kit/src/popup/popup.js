@@ -1,0 +1,450 @@
+/**
+ * Coursera Full Kit — Unified Popup Controller
+ */
+
+const TYPE_LABELS = {
+  lecture: 'Lecture (Video)',
+  supplement: 'Supplement (Reading)',
+  quiz: 'Quiz',
+  exam: 'Graded Exam',
+  programming: 'Programming',
+  'assignment-submission': 'Assignment',
+  peer: 'Peer Review',
+  'course-home': 'Course Home',
+};
+
+const PRESET_MODELS = new Set([
+  'gemini-3-flash-preview',
+  'gemini-2.5-flash',
+  'gemini-2.5-pro',
+]);
+
+let activeContext = null;
+let lastExtractedJson = '';
+
+// ===== UI HELPERS =====
+
+function showAlert(type, message) {
+  const el = document.getElementById('alert-box');
+  el.className = `alert ${type}`;
+  el.textContent = message;
+}
+
+function hideAlert() {
+  const el = document.getElementById('alert-box');
+  el.className = 'alert';
+  el.textContent = '';
+}
+
+function setLoading(btnId, loading, labelText) {
+  const btn = document.getElementById(btnId);
+  if (!btn) return;
+  btn.classList.toggle('loading', loading);
+  btn.disabled = loading;
+  const label = btn.querySelector('.btn-label');
+  if (label && labelText) {
+    label.textContent = labelText;
+  }
+}
+
+function switchTab(tabName) {
+  document.querySelectorAll('.tab').forEach((tab) => {
+    const isActive = tab.dataset.tab === tabName;
+    tab.classList.toggle('active', isActive);
+    tab.setAttribute('aria-selected', String(isActive));
+  });
+
+  document.querySelectorAll('.tab-panel').forEach((panel) => {
+    panel.classList.toggle('active', panel.id === `panel-${tabName}`);
+  });
+
+  const contextCard = document.getElementById('context-card');
+  const notCourseraCard = document.getElementById('not-coursera-card');
+
+  if (tabName === 'settings') {
+    contextCard.classList.add('hidden');
+    notCourseraCard.classList.add('hidden');
+  } else if (activeContext) {
+    contextCard.classList.remove('hidden');
+    notCourseraCard.classList.add('hidden');
+  } else {
+    contextCard.classList.add('hidden');
+    notCourseraCard.classList.remove('hidden');
+  }
+}
+
+function updateBulkProgressUI(state) {
+  const progBox = document.getElementById('bulk-progress');
+  const progMsg = document.getElementById('bulk-msg');
+  const progPct = document.getElementById('bulk-pct');
+  const progBar = document.getElementById('bulk-bar');
+  const stopBtn = document.getElementById('btn-stop-bulk');
+
+  if (!state || (!state.running && !state.total && !state.message)) {
+    progBox.classList.add('hidden');
+    return;
+  }
+
+  progBox.classList.remove('hidden');
+  progMsg.textContent = state.message || 'Working...';
+
+  const pct =
+    state.total > 0 ? Math.min(100, Math.round((state.current / state.total) * 100)) : 0;
+  progBar.style.width = `${pct}%`;
+  progPct.textContent = `${pct}%`;
+
+  stopBtn.classList.toggle('hidden', !state.running);
+  setLoading(
+    'btn-skip-all',
+    Boolean(state.running),
+    state.running ? 'Completing Course...' : 'Complete All Videos & Readings'
+  );
+}
+
+// ===== TAB & CONTEXT LOADING =====
+
+async function getActiveCourseraTab() {
+  const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
+  if (!tab?.url || !/^https:\/\/([^/]+\.)?coursera\.org\/learn\//.test(tab.url)) {
+    return null;
+  }
+  return tab;
+}
+
+async function sendToActiveTab(payload) {
+  const tab = await getActiveCourseraTab();
+  if (!tab) throw new Error('Open a Coursera course page (/learn/...) first.');
+  return { tab, response: await chrome.tabs.sendMessage(tab.id, payload) };
+}
+
+async function loadContext() {
+  try {
+    const { response } = await sendToActiveTab({ action: 'getContext' });
+    if (!response || response.error) {
+      throw new Error(response?.error || 'Context unavailable.');
+    }
+
+    activeContext = response;
+
+    document.getElementById('context-card').classList.remove('hidden');
+    document.getElementById('not-coursera-card').classList.add('hidden');
+    document.getElementById('complete-actions').classList.remove('hidden');
+    document.getElementById('quiz-actions').classList.remove('hidden');
+    document.getElementById('syllabus-actions').classList.remove('hidden');
+
+    document.getElementById('lbl-course').textContent = response.courseSlug || '--';
+    document.getElementById('lbl-type').textContent =
+      TYPE_LABELS[response.itemType] || response.itemType || '--';
+    document.getElementById('lbl-item').textContent =
+      response.itemId || (response.questionsCount ? `${response.questionsCount} Qs` : 'Overview');
+    document.getElementById('lbl-q-count').textContent = String(response.questionsCount || 0);
+
+    const canSkipSingle =
+      response.itemType === 'lecture' || response.itemType === 'supplement';
+    document.getElementById('btn-skip-current').disabled = !canSkipSingle;
+
+    updateBulkProgressUI(response.bulkState);
+
+    // Auto-switch to Quiz AI tab if quiz questions are detected on the page
+    if (response.questionsCount > 0 && !response.bulkState?.running) {
+      switchTab('quiz');
+    }
+  } catch (_) {
+    activeContext = null;
+    document.getElementById('context-card').classList.add('hidden');
+    document.getElementById('complete-actions').classList.add('hidden');
+    document.getElementById('quiz-actions').classList.add('hidden');
+    document.getElementById('syllabus-actions').classList.add('hidden');
+
+    const activeTab = document.querySelector('.tab.active')?.dataset.tab;
+    if (activeTab !== 'settings') {
+      document.getElementById('not-coursera-card').classList.remove('hidden');
+    }
+  }
+}
+
+// ===== COMPLETE ACTIONS =====
+
+document.getElementById('btn-skip-current').addEventListener('click', async () => {
+  hideAlert();
+  setLoading('btn-skip-current', true, 'Completing...');
+  try {
+    const { tab, response } = await sendToActiveTab({ action: 'markCompleted' });
+    if (response?.success) {
+      showAlert('success', response.message || 'Item completed! Reloading...');
+      setTimeout(() => chrome.tabs.reload(tab.id), 1400);
+    } else {
+      showAlert('error', response?.error || 'Could not mark item complete.');
+    }
+  } catch (err) {
+    showAlert('error', err.message);
+  } finally {
+    setLoading('btn-skip-current', false, 'Complete Current Item');
+  }
+});
+
+document.getElementById('btn-skip-all').addEventListener('click', async () => {
+  hideAlert();
+  setLoading('btn-skip-all', true, 'Starting...');
+  updateBulkProgressUI({
+    running: true,
+    current: 0,
+    total: 0,
+    message: 'Starting course completion...',
+  });
+
+  try {
+    const { response } = await sendToActiveTab({ action: 'markAllCompleted' });
+    if (!response?.success) {
+      throw new Error(response?.error || 'Failed to start bulk completion.');
+    }
+  } catch (err) {
+    showAlert('error', err.message);
+    setLoading('btn-skip-all', false, 'Complete All Videos & Readings');
+    document.getElementById('bulk-progress').classList.add('hidden');
+  }
+});
+
+document.getElementById('btn-stop-bulk').addEventListener('click', async () => {
+  try {
+    await sendToActiveTab({ action: 'stopBulkCompleted' });
+    document.getElementById('bulk-msg').textContent = 'Stopping after current batch...';
+  } catch (err) {
+    showAlert('error', err.message);
+  }
+});
+
+// ===== QUIZ AI ACTIONS =====
+
+document.getElementById('btn-solve-quiz').addEventListener('click', async () => {
+  hideAlert();
+  setLoading('btn-solve-quiz', true, 'Contacting AI...');
+  try {
+    await sendToActiveTab({ action: 'solveQuizDirectly' });
+    showAlert('info', 'AI solver started! Watch the status banner at the bottom of the Coursera page.');
+  } catch (err) {
+    showAlert('error', err.message);
+  } finally {
+    setLoading('btn-solve-quiz', false, 'Solve Current Quiz with AI');
+  }
+});
+
+document.getElementById('btn-extract-questions').addEventListener('click', async () => {
+  hideAlert();
+  setLoading('btn-extract-questions', true, 'Extracting...');
+  try {
+    const { response } = await sendToActiveTab({ action: 'getSelection' });
+    const data = response?.data || [];
+    if (data.length === 0) {
+      showAlert('error', 'No quiz questions found on this page.');
+      document.getElementById('extracted-box').classList.add('hidden');
+    } else {
+      lastExtractedJson = JSON.stringify(data, null, 2);
+      document.getElementById('extracted-pre').textContent = lastExtractedJson;
+      document.getElementById('extracted-box').classList.remove('hidden');
+    }
+  } catch (err) {
+    showAlert('error', err.message);
+  } finally {
+    setLoading('btn-extract-questions', false, 'Extract Questions (JSON)');
+  }
+});
+
+document.getElementById('btn-copy-json').addEventListener('click', async (e) => {
+  if (!lastExtractedJson) return;
+  await navigator.clipboard.writeText(lastExtractedJson);
+  e.target.textContent = 'Copied!';
+  setTimeout(() => {
+    e.target.textContent = 'Copy';
+  }, 1500);
+});
+
+// ===== SYLLABUS NAVIGATOR =====
+
+function renderSyllabus(syllabus) {
+  document.getElementById('stat-lectures').textContent = String(syllabus.counts.lectures);
+  document.getElementById('stat-readings').textContent = String(syllabus.counts.supplements);
+  document.getElementById('stat-quizzes').textContent = String(syllabus.counts.assessments);
+  document.getElementById('syllabus-summary').classList.remove('hidden');
+
+  const list = document.getElementById('syllabus-list');
+  list.innerHTML = '';
+
+  const assessments = syllabus.items.filter((item) => item.category === 'assessment');
+  const displayItems = assessments.length > 0 ? assessments : syllabus.items.slice(0, 25);
+
+  if (displayItems.length === 0) {
+    const empty = document.createElement('p');
+    empty.className = 'hint';
+    empty.textContent = 'No course items found.';
+    list.appendChild(empty);
+  } else {
+    for (const item of displayItems) {
+      const row = document.createElement('div');
+      row.className = 'syllabus-item';
+
+      const info = document.createElement('div');
+      info.className = 'syllabus-item-info';
+
+      const title = document.createElement('span');
+      title.className = 'syllabus-item-title';
+      title.textContent = item.name;
+      title.title = item.name;
+
+      const meta = document.createElement('span');
+      meta.className = 'syllabus-item-meta';
+      meta.textContent = `${item.typeName}${item.isLocked ? ' · Locked' : ''}`;
+
+      info.appendChild(title);
+      info.appendChild(meta);
+
+      const openBtn = document.createElement('button');
+      openBtn.className = 'btn btn-outline btn-sm';
+      openBtn.textContent = 'Open';
+      openBtn.addEventListener('click', async () => {
+        const tab = await getActiveCourseraTab();
+        if (tab) {
+          chrome.tabs.update(tab.id, { url: item.url });
+        } else {
+          chrome.tabs.create({ url: item.url });
+        }
+      });
+
+      row.appendChild(info);
+      row.appendChild(openBtn);
+      list.appendChild(row);
+    }
+  }
+
+  list.classList.remove('hidden');
+}
+
+document.getElementById('btn-load-syllabus').addEventListener('click', async () => {
+  hideAlert();
+  setLoading('btn-load-syllabus', true, 'Loading Syllabus...');
+  try {
+    const { response } = await sendToActiveTab({ action: 'getSyllabus' });
+    if (!response?.success) {
+      throw new Error(response?.error || 'Could not load syllabus.');
+    }
+    renderSyllabus(response.syllabus);
+  } catch (err) {
+    showAlert('error', err.message);
+  } finally {
+    setLoading('btn-load-syllabus', false, 'Refresh Course Syllabus');
+  }
+});
+
+// ===== SETTINGS =====
+
+function getSelectedModel() {
+  const select = document.getElementById('select-model');
+  if (select.value === 'custom') {
+    return document.getElementById('input-custom-model').value.trim() || 'gemini-3-flash-preview';
+  }
+  return select.value;
+}
+
+function loadSettings() {
+  chrome.storage.local.get(['userApiKey', 'geminiModel'], (data) => {
+    if (data.userApiKey) {
+      document.getElementById('input-api-key').value = data.userApiKey;
+    }
+
+    const model = (data.geminiModel || 'gemini-3-flash-preview').trim();
+    const select = document.getElementById('select-model');
+    const customInput = document.getElementById('input-custom-model');
+
+    if (PRESET_MODELS.has(model)) {
+      select.value = model;
+      customInput.classList.add('hidden');
+    } else {
+      select.value = 'custom';
+      customInput.value = model;
+      customInput.classList.remove('hidden');
+    }
+
+    document.getElementById('lbl-active-model').textContent = model;
+  });
+}
+
+document.getElementById('select-model').addEventListener('change', (e) => {
+  const customInput = document.getElementById('input-custom-model');
+  customInput.classList.toggle('hidden', e.target.value !== 'custom');
+});
+
+document.getElementById('btn-toggle-key').addEventListener('click', (e) => {
+  const input = document.getElementById('input-api-key');
+  const isPwd = input.type === 'password';
+  input.type = isPwd ? 'text' : 'password';
+  e.target.textContent = isPwd ? 'Hide' : 'Show';
+});
+
+document.getElementById('btn-save-settings').addEventListener('click', () => {
+  const userApiKey = document.getElementById('input-api-key').value.trim();
+  const geminiModel = getSelectedModel();
+
+  chrome.storage.local.set({ userApiKey, geminiModel }, () => {
+    document.getElementById('lbl-active-model').textContent = geminiModel;
+    const status = document.getElementById('settings-status');
+    status.textContent = 'Saved!';
+    setTimeout(() => {
+      status.textContent = '';
+    }, 2000);
+  });
+});
+
+document.getElementById('btn-test-key').addEventListener('click', () => {
+  hideAlert();
+  setLoading('btn-test-key', true, 'Testing...');
+  const apiKey = document.getElementById('input-api-key').value.trim();
+  const model = getSelectedModel();
+
+  chrome.runtime.sendMessage({ action: 'testGeminiKey', apiKey, model }, (res) => {
+    setLoading('btn-test-key', false, 'Test Key');
+    if (res?.ok) {
+      showAlert('success', `Connected to Gemini (${res.model}) successfully!`);
+    } else {
+      showAlert('error', res?.error || 'Gemini connection test failed.');
+    }
+  });
+});
+
+// ===== NAVIGATION & RUNTIME UPDATES =====
+
+document.querySelectorAll('.tab').forEach((tab) => {
+  tab.addEventListener('click', () => {
+    hideAlert();
+    switchTab(tab.dataset.tab);
+  });
+});
+
+document.getElementById('btn-refresh').addEventListener('click', () => {
+  hideAlert();
+  loadContext();
+});
+
+document.getElementById('btn-open-coursera').addEventListener('click', () => {
+  chrome.tabs.create({ url: 'https://www.coursera.org/' });
+});
+
+chrome.runtime.onMessage.addListener((message) => {
+  if (message.action === 'progressUpdate') {
+    updateBulkProgressUI(message);
+    if (message.status === 'done') {
+      showAlert('success', message.message || 'Course media completed!');
+      setTimeout(async () => {
+        const tab = await getActiveCourseraTab();
+        if (tab) chrome.tabs.reload(tab.id);
+      }, 2000);
+    } else if (message.status === 'stopped') {
+      showAlert('info', message.message || 'Bulk run stopped.');
+    } else if (message.status === 'error') {
+      showAlert('error', message.message || 'Bulk run failed.');
+    }
+  }
+});
+
+// Initialize
+loadSettings();
+loadContext();

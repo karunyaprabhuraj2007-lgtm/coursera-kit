@@ -1,0 +1,200 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Coursera Full Kit</title>
+  <link rel="stylesheet" href="popup.css" />
+</head>
+<body>
+  <div class="shell">
+    <!-- Header -->
+    <header class="header">
+      <div class="brand">
+        <div class="logo">
+          <svg viewBox="0 0 24 24" aria-hidden="true">
+            <path d="M12 3L1 9l4 2.18v6L12 21l7-3.82v-6l2-1.09V17h2V9L12 3zm6.82 6L12 12.72 5.18 9 12 5.28 18.82 9zM17 15.99l-5 2.73-5-2.73v-3.72L12 15l5-2.73v3.72z" />
+          </svg>
+        </div>
+        <div>
+          <h1>Coursera Full Kit</h1>
+          <p>Course &amp; Quiz Automation</p>
+        </div>
+      </div>
+      <button id="btn-refresh" class="icon-btn" title="Refresh page context">
+        <svg viewBox="0 0 24 24" aria-hidden="true">
+          <path d="M17.65 6.35A7.96 7.96 0 0 0 12 4c-4.42 0-7.99 3.58-7.99 8s3.57 8 7.99 8c3.73 0 6.84-2.55 7.73-6h-2.08A5.99 5.99 0 0 1 12 18c-3.31 0-6-2.69-6-6s2.69-6 6-6c1.66 0 3.14.69 4.22 1.78L13 11h7V4l-2.35 2.35z" />
+        </svg>
+      </button>
+    </header>
+
+    <!-- Alert Banner -->
+    <div id="alert-box" class="alert" role="alert"></div>
+
+    <!-- Navigation Tabs -->
+    <nav class="tabs" role="tablist">
+      <button class="tab active" data-tab="complete" role="tab" aria-selected="true">Complete</button>
+      <button class="tab" data-tab="quiz" role="tab" aria-selected="false">Quiz AI</button>
+      <button class="tab" data-tab="syllabus" role="tab" aria-selected="false">Syllabus</button>
+      <button class="tab" data-tab="settings" role="tab" aria-selected="false">Settings</button>
+    </nav>
+
+    <!-- Context Card (Visible on course tabs when on Coursera) -->
+    <section id="context-card" class="card context-card hidden">
+      <div class="card-badge">
+        <span class="dot"></span>
+        <span>COURSE DETECTED</span>
+      </div>
+      <div class="kv-row">
+        <span class="kv-label">Course</span>
+        <span class="kv-val truncate" id="lbl-course">--</span>
+      </div>
+      <div class="kv-row">
+        <span class="kv-label">Page Type</span>
+        <span class="kv-val accent" id="lbl-type">--</span>
+      </div>
+      <div class="kv-row">
+        <span class="kv-label">Item / Quiz</span>
+        <span class="kv-val" id="lbl-item">--</span>
+      </div>
+    </section>
+
+    <!-- Empty State when not on Coursera /learn/ -->
+    <section id="not-coursera-card" class="card empty-card hidden">
+      <p>Open any Coursera course page (<code>coursera.org/learn/...</code>) to automate videos, readings, or quizzes.</p>
+      <button id="btn-open-coursera" class="btn btn-outline">Open Coursera</button>
+    </section>
+
+    <!-- TAB 1: MEDIA & COURSE COMPLETION -->
+    <section id="panel-complete" class="tab-panel active">
+      <div id="complete-actions" class="stack hidden">
+        <button id="btn-skip-current" class="btn btn-primary">
+          <span class="spinner"></span>
+          <span class="btn-label">Complete Current Item</span>
+        </button>
+
+        <button id="btn-skip-all" class="btn btn-magic">
+          <span class="spinner"></span>
+          <span class="btn-label">Complete All Videos &amp; Readings</span>
+        </button>
+
+        <div id="bulk-progress" class="card progress-card hidden">
+          <div class="progress-head">
+            <span id="bulk-msg">Initializing...</span>
+            <span id="bulk-pct">0%</span>
+          </div>
+          <div class="progress-track">
+            <div id="bulk-bar" class="progress-fill"></div>
+          </div>
+          <button id="btn-stop-bulk" class="btn btn-danger btn-sm">Stop Bulk Run</button>
+        </div>
+      </div>
+      <p class="hint">Works for enrolled courses. Quizzes &amp; graded exams are handled in the <strong>Quiz AI</strong> tab.</p>
+    </section>
+
+    <!-- TAB 2: AI QUIZ SOLVER -->
+    <section id="panel-quiz" class="tab-panel">
+      <div id="quiz-actions" class="stack hidden">
+        <div class="card info-card">
+          <div class="kv-row">
+            <span class="kv-label">Detected Questions</span>
+            <span class="kv-val accent" id="lbl-q-count">0</span>
+          </div>
+          <div class="kv-row">
+            <span class="kv-label">AI Model</span>
+            <span class="kv-val" id="lbl-active-model">gemini-3-flash-preview</span>
+          </div>
+        </div>
+
+        <button id="btn-solve-quiz" class="btn btn-primary">
+          <span class="spinner"></span>
+          <span class="btn-label">Solve Current Quiz with AI</span>
+        </button>
+
+        <button id="btn-extract-questions" class="btn btn-outline">
+          <span class="spinner"></span>
+          <span class="btn-label">Extract Questions (JSON)</span>
+        </button>
+
+        <div id="extracted-box" class="card extracted-card hidden">
+          <div class="extracted-head">
+            <strong>Extracted Questions</strong>
+            <button id="btn-copy-json" class="btn btn-sm btn-primary">Copy</button>
+          </div>
+          <pre id="extracted-pre"></pre>
+        </div>
+      </div>
+    </section>
+
+    <!-- TAB 3: SYLLABUS & QUIZ NAVIGATOR -->
+    <section id="panel-syllabus" class="tab-panel">
+      <div id="syllabus-actions" class="stack hidden">
+        <button id="btn-load-syllabus" class="btn btn-outline">
+          <span class="spinner"></span>
+          <span class="btn-label">Load Course Syllabus</span>
+        </button>
+
+        <div id="syllabus-summary" class="stats-grid hidden">
+          <div class="stat-pill">
+            <span class="stat-num" id="stat-lectures">0</span>
+            <span class="stat-lbl">Videos</span>
+          </div>
+          <div class="stat-pill">
+            <span class="stat-num" id="stat-readings">0</span>
+            <span class="stat-lbl">Readings</span>
+          </div>
+          <div class="stat-pill">
+            <span class="stat-num" id="stat-quizzes">0</span>
+            <span class="stat-lbl">Quizzes</span>
+          </div>
+        </div>
+
+        <div id="syllabus-list" class="syllabus-list hidden"></div>
+      </div>
+    </section>
+
+    <!-- TAB 4: AI SETTINGS -->
+    <section id="panel-settings" class="tab-panel">
+      <div class="card stack">
+        <div class="field">
+          <label for="input-api-key">Gemini API Key</label>
+          <div class="input-row">
+            <input type="password" id="input-api-key" placeholder="Paste your Gemini API key" autocomplete="off" />
+            <button id="btn-toggle-key" class="btn btn-outline btn-compact" type="button">Show</button>
+          </div>
+        </div>
+
+        <div class="field">
+          <label for="select-model">Gemini Model</label>
+          <select id="select-model">
+            <option value="gemini-3-flash-preview">gemini-3-flash-preview (Default)</option>
+            <option value="gemini-2.5-flash">gemini-2.5-flash</option>
+            <option value="gemini-2.5-pro">gemini-2.5-pro</option>
+            <option value="custom">Custom model ID...</option>
+          </select>
+          <input type="text" id="input-custom-model" class="hidden" placeholder="Enter custom Gemini model ID" autocomplete="off" />
+        </div>
+
+        <div class="btn-row">
+          <button id="btn-save-settings" class="btn btn-primary">Save Settings</button>
+          <button id="btn-test-key" class="btn btn-outline">
+            <span class="spinner"></span>
+            <span class="btn-label">Test Key</span>
+          </button>
+        </div>
+
+        <div class="settings-footer">
+          <span id="settings-status" class="settings-status"></span>
+          <a href="https://ai.google.dev/aistudio" target="_blank" rel="noopener noreferrer" class="link">Get Free API Key &rarr;</a>
+        </div>
+      </div>
+    </section>
+
+    <footer class="footer">
+      Coursera Full Kit v1.0 &middot; Local session &amp; user-provided Gemini key only
+    </footer>
+  </div>
+
+  <script src="popup.js"></script>
+</body>
+</html>
