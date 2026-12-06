@@ -39,7 +39,9 @@ async function persistFullCourseState() {
     // Ignore storage quota errors
   }
   try {
-    chrome.runtime.sendMessage({ action: 'fullCourseStateUpdate', state: fullCourseState });
+    Promise.resolve(
+      chrome.runtime.sendMessage({ action: 'fullCourseStateUpdate', state: fullCourseState })
+    ).catch(() => {});
   } catch (_) {
     // Popup may be closed
   }
@@ -988,6 +990,12 @@ chrome.runtime.onMessage.addListener((request, _sender, sendResponse) => {
       courseInput: request.courseInput,
       autoSubmit: request.autoSubmit !== false,
       quizzesOnly: Boolean(request.quizzesOnly),
+    }).catch((err) => {
+      updateFullCourseState({
+        running: false,
+        phase: 'error',
+        message: err?.message || 'Full Course Mode failed.',
+      });
     });
     sendResponse({ success: true });
     return false;

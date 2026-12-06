@@ -222,6 +222,10 @@ async function sendToActiveTab(payload) {
 async function loadFullCourseState() {
   return new Promise((resolve) => {
     chrome.runtime.sendMessage({ action: 'getFullCourseState' }, (res) => {
+      if (chrome.runtime.lastError) {
+        resolve(null);
+        return;
+      }
       if (res?.state) {
         updateFullCourseUI(res.state);
       }
@@ -306,9 +310,12 @@ async function startOrchestrator({ quizzesOnly = false } = {}) {
       { action: 'startFullCourseMode', tabId: targetTabId, courseInput, autoSubmit, quizzesOnly },
       (res) => {
         if (quizzesOnly) setLoading(triggerBtnId, false, defaultLabel);
-        if (!res?.success) {
+        if (chrome.runtime.lastError || !res?.success) {
           setLoading('btn-full-course', false, 'Complete Entire Course (All-in-One)');
-          showAlert('error', res?.error || 'Could not start.');
+          showAlert(
+            'error',
+            chrome.runtime.lastError?.message || res?.error || 'Could not start.'
+          );
           return;
         }
         updateFullCourseUI({
@@ -342,6 +349,7 @@ document.getElementById('btn-quizzes-only').addEventListener('click', () => {
 
 document.getElementById('btn-stop-full-course').addEventListener('click', () => {
   chrome.runtime.sendMessage({ action: 'stopFullCourseMode' }, (res) => {
+    if (chrome.runtime.lastError) return;
     if (res?.success) {
       document.getElementById('fc-msg').textContent = 'Stopping after current step...';
     }
@@ -748,6 +756,10 @@ document.getElementById('btn-test-key').addEventListener('click', () => {
 
   chrome.runtime.sendMessage(payload, (res) => {
     setLoading('btn-test-key', false, 'Test Key');
+    if (chrome.runtime.lastError) {
+      showAlert('error', chrome.runtime.lastError.message);
+      return;
+    }
     if (res?.ok) {
       showAlert('success', `Connected to ${res.model} successfully!`);
     } else {

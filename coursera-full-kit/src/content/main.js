@@ -19,7 +19,9 @@
 
   function broadcastProgress(payload) {
     try {
-      chrome.runtime.sendMessage({ action: 'progressUpdate', ...payload });
+      Promise.resolve(
+        chrome.runtime.sendMessage({ action: 'progressUpdate', ...payload })
+      ).catch(() => {});
     } catch (_) {
       // Popup may be closed; in-page banner still displays live progress
     }
@@ -100,13 +102,15 @@
           root.banner?.show(message, 'info');
           broadcastProgress({ ...bulkState, status: 'running' });
           try {
-            chrome.runtime.sendMessage({
-              action: 'fullCourseMediaProgress',
-              current,
-              total,
-              failed: failed || 0,
-              message,
-            });
+            Promise.resolve(
+              chrome.runtime.sendMessage({
+                action: 'fullCourseMediaProgress',
+                current,
+                total,
+                failed: failed || 0,
+                message,
+              })
+            ).catch(() => {});
           } catch (_) {
             // Ignore when background listener isn't tracking full-course mode
           }
