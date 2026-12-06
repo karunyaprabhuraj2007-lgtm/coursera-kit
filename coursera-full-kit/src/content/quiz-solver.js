@@ -150,6 +150,30 @@
         tier2.push({ block: container, directField: null });
       }
     }
+    if (tier2.length > 0) return tier2;
+
+    // Tier 2b: Group visible radio inputs by `name` (handles CDS quizzes without .css-* or [id^="prompt-"])
+    const radios = Array.from(scope.querySelectorAll('input[type="radio"]')).filter(
+      (r) => !isIgnoredHelperInput(r) && !r.closest('[role="dialog"]')
+    );
+    if (radios.length > 0) {
+      const byName = new Map();
+      for (const r of radios) {
+        const key = r.name || 'default';
+        if (!byName.has(key)) byName.set(key, []);
+        byName.get(key).push(r);
+      }
+      for (const group of byName.values()) {
+        const first = group[0];
+        const container =
+          first.closest('[data-testid^="part-"], fieldset, [role="group"], [role="radiogroup"]') ||
+          first.closest('div')?.parentElement?.parentElement;
+        if (container && !seen.has(container)) {
+          seen.add(container);
+          tier2.push({ block: container, directField: null });
+        }
+      }
+    }
     return tier2;
   }
 
@@ -444,16 +468,16 @@
     // Include <a> links too: Coursera renders many "Start assignment" CTAs as styled <a> links without role="button"
     const candidates = Array.from(scope.querySelectorAll('button, a, [role="button"]'));
     const startPatterns = [
-      /^start(\s*(the|this|practice|graded)?\s*(assignment|quiz|exam|assessment|practice|test))?/i,
-      /^resume(\s*(the|this|practice|graded)?\s*(assignment|quiz|exam|submission|assessment))?/i,
-      /^try\s*again/i,
-      /^retake(\s*(assignment|quiz|exam|assessment))?/i,
-      /^create\s*submission/i,
-      /^edit\s*submission/i,
-      /^go\s*to\s*(assignment|assessment|quiz)/i,
-      /^open\s*(assignment|assessment)/i,
-      /^begin(\s*(assignment|quiz|exam|assessment))?/i,
-      /^attempt/i,
+      /^start(\s*(the|this|practice|graded)?\s*(assignment|quiz|exam|assessment|practice|test))?$/i,
+      /^resume(\s*(the|this|practice|graded)?\s*(assignment|quiz|exam|submission|assessment))?$/i,
+      /^try\s*again$/i,
+      /^retake(\s*(assignment|quiz|exam|assessment))?$/i,
+      /^create\s*submission$/i,
+      /^edit\s*submission$/i,
+      /^go\s*to\s*(assignment|assessment|quiz)$/i,
+      /^open\s*(assignment|assessment)$/i,
+      /^begin(\s*(assignment|quiz|exam|assessment))?$/i,
+      /^attempt(\s*(assignment|quiz|exam))?$/i,
       /^continue(\s*(assignment|submission))?$/i,
     ];
 
@@ -533,7 +557,36 @@
       return 'External cloud/coding lab runs in an external sandbox and requires manual completion.';
     }
 
+    const launchBtn = Array.from(scope.querySelectorAll('button, a, [role="button"]')).find((el) => {
+      if (!isVisible(el) || isIgnoredHelperInput(el)) return false;
+      const txt = normalizeText(el.innerText);
+      return /^(launch|open)\s*(lab|app|tool|workspace|notebook)$/i.test(txt);
+    });
+    if (launchBtn) {
+      return `Cloud lab ("${launchBtn.innerText.trim()}") requires launching the lab workspace manually.`;
+    }
+
     return null;
+  }
+
+  async function handlePreStartDialog() {
+    const dialog = document.querySelector('[role="dialog"]');
+    if (!dialog) return false;
+    checkHonorCodeBoxes();
+    await sleep(250);
+    const confirmBtn = Array.from(dialog.querySelectorAll('button, a[role="button"]')).find(
+      (btn) => {
+        if (!isVisible(btn)) return false;
+        const txt = normalizeText(btn.innerText);
+        return /^(start|continue|agree|begin|open|confirm|resume|ok|proceed)/i.test(txt);
+      }
+    );
+    if (confirmBtn) {
+      clickElement(confirmBtn);
+      await sleep(1200);
+      return true;
+    }
+    return false;
   }
 
   function checkHonorCodeBoxes() {
@@ -970,7 +1023,8 @@
         const targetHref =
           ready.startBtn.tagName === 'A' && ready.startBtn.href ? ready.startBtn.href : null;
         clickElement(ready.startBtn);
-        await sleep(1600);
+        await sleep(1400);
+        await handlePreStartDialog();
         if (targetHref && window.location.href === prevHref && !findStrictQuestionEntries().length) {
           window.location.assign(targetHref);
           await sleep(1800);
@@ -1069,7 +1123,8 @@
       const targetHref =
         ready.startBtn.tagName === 'A' && ready.startBtn.href ? ready.startBtn.href : null;
       clickElement(ready.startBtn);
-      await sleep(1600);
+      await sleep(1400);
+      await handlePreStartDialog();
       if (targetHref && window.location.href === prevHref && !findStrictQuestionEntries().length) {
         window.location.assign(targetHref);
         await sleep(1800);

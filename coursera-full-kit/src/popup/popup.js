@@ -147,6 +147,15 @@ function updateFullCourseUI(state) {
     for (const r of results) {
       const row = document.createElement('div');
       row.className = 'fc-result-item';
+      row.style.flexDirection = 'column';
+      row.style.alignItems = 'stretch';
+      row.style.gap = '2px';
+
+      const top = document.createElement('div');
+      top.style.display = 'flex';
+      top.style.justifyContent = 'space-between';
+      top.style.alignItems = 'center';
+      top.style.gap = '8px';
 
       const name = document.createElement('span');
       name.className = 'fc-result-name';
@@ -174,8 +183,19 @@ function updateFullCourseUI(state) {
         right.appendChild(openBtn);
       }
 
-      row.appendChild(name);
-      row.appendChild(right);
+      top.appendChild(name);
+      top.appendChild(right);
+      row.appendChild(top);
+
+      if (r.reason && (r.status === 'skipped' || r.status === 'error')) {
+        const reasonEl = document.createElement('div');
+        reasonEl.style.fontSize = '10px';
+        reasonEl.style.color = '#94a3b8';
+        reasonEl.style.lineHeight = '1.3';
+        reasonEl.textContent = r.reason;
+        row.appendChild(reasonEl);
+      }
+
       resultsBox.appendChild(row);
     }
   } else {
