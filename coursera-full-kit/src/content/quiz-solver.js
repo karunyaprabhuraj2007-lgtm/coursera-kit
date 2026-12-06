@@ -100,9 +100,8 @@
       : 'Practical assignment response';
   }
 
-  function findQuestionEntries() {
-    const scope = getMainScope();
-    if (!scope) return [];
+  function findStrictQuestionEntries() {
+    const scope = getMainScope() || document;
 
     // Tier 1: Standard Coursera question containers (search full document like reference solver)
     const primaryBlocks = Array.from(
@@ -129,7 +128,55 @@
         tier2.push({ block: container, directField: null });
       }
     }
-    if (tier2.length > 0) return tier2;
+    return tier2;
+  }
+
+  function isIgnoredHelperInput(el) {
+    if (
+      el.closest(
+        'header, nav, aside, [role="search"], [role="banner"], [role="complementary"], #cfk-nokey-overlay'
+      )
+    ) {
+      return true;
+    }
+    if (
+      el.closest(
+        '[data-testid*="coach" i], [class*="coach" i], [data-testid*="goal" i], [data-testid*="feedback" i], [data-testid*="chat" i]'
+      )
+    ) {
+      return true;
+    }
+    const hint = normalizeText(
+      el.getAttribute('aria-label') || el.getAttribute('placeholder') || ''
+    );
+    if (
+      el.getAttribute('role') === 'searchbox' ||
+      el.type === 'search' ||
+      /search|ask\s*coach|help\s*me|message\s*coach|today.?s\s*goal/.test(hint)
+    ) {
+      return true;
+    }
+    return false;
+  }
+
+  function findQuestionEntries({ allowTier3 = true } = {}) {
+    const strict = findStrictQuestionEntries();
+    if (strict.length > 0) return strict;
+
+    if (!allowTier3) return [];
+
+    // Do not fall back to generic form scraping while still on a Start/Cover screen
+    if (findStartButton() || findMarkCompleteButton()) return [];
+
+    const scope = getMainScope();
+    if (!scope) return [];
+
+    // Only use Tier 3 if a submission form or submit/preview button is actually present
+    const hasSubmitControl = Boolean(findSubmitButton(document, { allowPreview: true }));
+    const isSubmissionRoute = /\/(assignment-submission|peer|attempt)\b/i.test(
+      window.location.pathname
+    );
+    if (!hasSubmitControl && !isSubmissionRoute) return [];
 
     // Tier 3: Practical assignment / peer submission form fallback
     const rawFields = Array.from(
@@ -138,9 +185,7 @@
       )
     ).filter((el) => {
       if (!isVisible(el)) return false;
-      if (el.closest('header, nav, [role="search"]')) return false;
-      if (el.getAttribute('role') === 'searchbox' || el.type === 'search') return false;
-      // Avoid nested contenteditable inside another contenteditable
+      if (isIgnoredHelperInput(el)) return false;
       if (el.parentElement?.closest('[contenteditable="true"]')) return false;
       return true;
     });
@@ -169,8 +214,8 @@
     return entries;
   }
 
-  function scrapeAssessment() {
-    const entries = findQuestionEntries();
+  function scrapeAssessment(options = {}) {
+    const entries = findQuestionEntries(options);
     const scraped = [];
 
     entries.forEach(({ block, directField }, index) => {
@@ -557,11 +602,13 @@
     let seenLabCount = 0;
 
     while (Date.now() - start < timeoutMs) {
-      const scraped = scrapeAssessment();
-      if (scraped.length > 0) {
-        return { state: 'questions', count: scraped.length };
+      // 1. Check strict Coursera quiz/question blocks first
+      const strictScraped = scrapeAssessment({ allowTier3: false });
+      if (strictScraped.length > 0) {
+        return { state: 'questions', count: strictScraped.length };
       }
 
+      // 2. Check Mark as complete / Start assignment buttons BEFORE generic Tier 3
       const markBtn = findMarkCompleteButton();
       if (markBtn) {
         seenCompleteCount += 1;
@@ -580,6 +627,12 @@
         }
       } else {
         seenStartCount = 0;
+      }
+
+      // 3. Only check Tier 3 practical form fields when no Start/MarkComplete button is present
+      const tier3Scraped = scrapeAssessment({ allowTier3: true });
+      if (tier3Scraped.length > 0) {
+        return { state: 'questions', count: tier3Scraped.length };
       }
 
       const manualReason = detectExternalLabOrUpload();
@@ -874,8 +927,8 @@
     const preInstructions = instructionsContext || extractPageInstructions();
     await ensureSubmissionTabOpen();
 
-    if (openCoverIfNeeded && scrapeAssessment().length === 0) {
-      const ready = await waitForQuestionsOrCover(3500);
+    if (openCoverIfNeeded) {
+      const ready = await waitForQuestionsOrCover(4500);
       if (ready.state === 'mark_complete' && ready.btn) {
         ready.btn.click();
         await sleep(1200);
@@ -886,9 +939,9 @@
         root.banner?.show('Opening assessment attempt...', 'info');
         checkHonorCodeBoxes();
         ready.startBtn.click();
-        await sleep(1200);
+        await sleep(1400);
         await ensureSubmissionTabOpen();
-        await waitForQuestionsOrCover(8000);
+        await waitForQuestionsOrCover(9000);
       }
     }
 
