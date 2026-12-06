@@ -551,7 +551,117 @@ async function callGemini({ prompt, apiKey, model, maxOutputTokens }) {
   return { text, modelUsed: resolvedModel };
 }
 
-async function callGeminiWithFallback({ prompt, apiKeys, primaryModel, autoFallback = true, maxOutputTokens }) {
+function parseKeyList(raw) {
+  const list = String(raw || '')
+    .split(/[\n,;]+/)
+    .map((k) => k.trim())
+    .filter(Boolean);
+  return Array.from(new Set(list));
+}
+
+function keyFingerprint(provider, key, model) {
+  const tail = String(key || '').slice(-10);
+  return `${provider}:${tail}:${model || 'default'}`;
+}
+
+function parseCooldownMs(errorMessage) {
+  const msg = String(errorMessage || '');
+  const hourMatch = msg.match(/(\d+(?:\.\d+)?)\s*h/i);
+  const minMatch = msg.match(/(\d+(?:\.\d+)?)\s*m(?!s)/i);
+  const secMatch = msg.match(/(\d+(?:\.\d+)?)\s*s/i);
+  if (hourMatch || minMatch || secMatch) {
+    const h = hourMatch ? parseFloat(hourMatch[1]) * 3600000 : 0;
+    const m = minMatch ? parseFloat(minMatch[1]) * 60000 : 0;
+    const s = secMatch ? parseFloat(secMatch[1]) * 1000 : 0;
+    return Math.max(15000, Math.min(24 * 3600000, Math.round(h + m + s)));
+  }
+  if (/per\s*day|daily|free_tier_requests/i.test(msg)) {
+    return 6 * 3600000;
+  }
+  return 65000;
+}
+
+async function loadKeyCooldowns() {
+  const { keyCooldowns = {} } = await chrome.storage.local.get(['keyCooldowns']);
+  const now = Date.now();
+  const active = {};
+  let changed = false;
+  for (const [k, until] of Object.entries(keyCooldowns)) {
+    if (until > now) active[k] = until;
+    else changed = true;
+  }
+  if (changed) {
+    await chrome.storage.local.set({ keyCooldowns: active }).catch(() => {});
+  }
+  return active;
+}
+
+async function markKeyCooldown(provider, key, model, errorMessage) {
+  const active = await loadKeyCooldowns();
+  active[keyFingerprint(provider, key, model)] = Date.now() + parseCooldownMs(errorMessage);
+  await chrome.storage.local.set({ keyCooldowns: active }).catch(() => {});
+}
+
+async function nextRoundRobinStart(poolName, length) {
+  if (length <= 1) return 0;
+  const { keyPointers = {} } = await chrome.storage.local.get(['keyPointers']);
+  const idx = (keyPointers[poolName] || 0) % length;
+  keyPointers[poolName] = (idx + 1) % length;
+  await chrome.storage.local.set({ keyPointers }).catch(() => {});
+  return idx;
+}
+
+function buildQuestionCacheKey(q) {
+  const norm = (s) => String(s || '').replace(/\s+/g, ' ').trim().toLowerCase();
+  const opts = Array.isArray(q.options) ? q.options.map(norm).sort().join('||') : '';
+  return `${norm(q.type)}|${norm(q.question)}|${opts}`;
+}
+
+async function lookupCachedAnswers(questionsArray) {
+  const { aiAnswerCache = {} } = await chrome.storage.local.get(['aiAnswerCache']);
+  const cached = [];
+  const missing = [];
+  for (const q of questionsArray) {
+    const key = buildQuestionCacheKey(q);
+    const hit = aiAnswerCache[key];
+    if (hit && Array.isArray(hit) && hit.length > 0) {
+      cached.push({ questionNumber: q.questionNumber, correctOptions: hit });
+    } else {
+      missing.push(q);
+    }
+  }
+  return { cached, missing };
+}
+
+async function storeCachedAnswers(questionsArray, answersArray) {
+  if (!Array.isArray(answersArray) || answersArray.length === 0) return;
+  const { aiAnswerCache = {} } = await chrome.storage.local.get(['aiAnswerCache']);
+  const qByNum = new Map(questionsArray.map((q) => [q.questionNumber, q]));
+
+  for (const ans of answersArray) {
+    const q = qByNum.get(ans.questionNumber);
+    if (q && Array.isArray(ans.correctOptions) && ans.correctOptions.length > 0) {
+      aiAnswerCache[buildQuestionCacheKey(q)] = ans.correctOptions;
+    }
+  }
+
+  // Keep cache bounded at 400 entries
+  const keys = Object.keys(aiAnswerCache);
+  if (keys.length > 400) {
+    for (const k of keys.slice(0, keys.length - 400)) {
+      delete aiAnswerCache[k];
+    }
+  }
+  await chrome.storage.local.set({ aiAnswerCache }).catch(() => {});
+}
+
+async function callGeminiWithFallback({
+  prompt,
+  apiKeys,
+  primaryModel,
+  autoFallback = true,
+  maxOutputTokens,
+}) {
   const modelQueue = [primaryModel];
   if (autoFallback) {
     for (const m of GEMINI_FALLBACK_MODELS) {
@@ -559,21 +669,81 @@ async function callGeminiWithFallback({ prompt, apiKeys, primaryModel, autoFallb
     }
   }
 
+  const cooldowns = await loadKeyCooldowns();
+  const startIdx = await nextRoundRobinStart('gemini', apiKeys.length);
+  const rotatedKeys = apiKeys.map((_, i) => apiKeys[(startIdx + i) % apiKeys.length]);
+
   let lastError = null;
-  for (const apiKey of apiKeys) {
-    for (const model of modelQueue) {
+  let skippedAllCooldown = true;
+
+  for (const model of modelQueue) {
+    for (const apiKey of rotatedKeys) {
+      const fp = keyFingerprint('gemini', apiKey, model);
+      if (cooldowns[fp] && cooldowns[fp] > Date.now()) {
+        continue;
+      }
+      skippedAllCooldown = false;
       try {
         return await callGemini({ prompt, apiKey, model, maxOutputTokens });
       } catch (err) {
         lastError = err;
-        if (!err.isQuota && err.status !== 404) {
-          throw err;
+        if (err.isQuota) {
+          await markKeyCooldown('gemini', apiKey, model, err.message);
+          continue;
         }
+        if (err.status === 404 || err.status === 400 || err.status === 403 || err.status === 401) {
+          continue;
+        }
+        throw err;
       }
     }
   }
 
+  if (skippedAllCooldown && !lastError) {
+    throw new Error('All Gemini keys/models are currently on quota cooldown.');
+  }
   throw lastError || new Error('All Gemini models/keys failed.');
+}
+
+async function callGroqWithPool({ apiKeys, model, prompt, maxTokens }) {
+  const cooldowns = await loadKeyCooldowns();
+  const startIdx = await nextRoundRobinStart('groq', apiKeys.length);
+  const rotatedKeys = apiKeys.map((_, i) => apiKeys[(startIdx + i) % apiKeys.length]);
+
+  let lastError = null;
+  let skippedAllCooldown = true;
+
+  for (const apiKey of rotatedKeys) {
+    const fp = keyFingerprint('groq', apiKey, model);
+    if (cooldowns[fp] && cooldowns[fp] > Date.now()) {
+      continue;
+    }
+    skippedAllCooldown = false;
+    try {
+      return await callOpenAICompatible({
+        endpoint: GROQ_ENDPOINT,
+        apiKey,
+        model,
+        prompt,
+        maxTokens,
+      });
+    } catch (err) {
+      lastError = err;
+      if (isQuotaError(0, err.message) || /429|rate|limit/i.test(err.message)) {
+        await markKeyCooldown('groq', apiKey, model, err.message);
+        continue;
+      }
+      if (/401|403|invalid/i.test(err.message)) {
+        continue;
+      }
+      throw err;
+    }
+  }
+
+  if (skippedAllCooldown && !lastError) {
+    throw new Error('All Groq keys are currently on cooldown.');
+  }
+  throw lastError || new Error('All Groq keys failed.');
 }
 
 async function callOpenAICompatible({ endpoint, apiKey, model, prompt, maxTokens }) {
@@ -687,17 +857,20 @@ async function callLocalOllama({ prompt, preferredModel, maxTokens }) {
 async function callKeylessPublicAI({ prompt, maxTokens }) {
   let lastErr = null;
   for (const model of POLLINATIONS_MODELS) {
-    try {
-      const res = await callOpenAICompatible({
-        endpoint: POLLINATIONS_ENDPOINT,
-        apiKey: '',
-        model,
-        prompt,
-        maxTokens,
-      });
-      return { text: res.text, modelUsed: `Free Cloud AI (${model})` };
-    } catch (err) {
-      lastErr = err;
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      try {
+        const res = await callOpenAICompatible({
+          endpoint: POLLINATIONS_ENDPOINT,
+          apiKey: '',
+          model,
+          prompt,
+          maxTokens,
+        });
+        return { text: res.text, modelUsed: `Free Cloud AI (${model})` };
+      } catch (err) {
+        lastErr = err;
+        if (attempt === 0) await sleep(1500);
+      }
     }
   }
   throw lastErr || new Error('Free keyless AI endpoint unavailable.');
@@ -709,6 +882,7 @@ async function resolveAIConfig(overrides = {}) {
     'userApiKey',
     'geminiModel',
     'autoFallbackGemini',
+    'autoCascadeProviders',
     'groqApiKey',
     'groqModel',
     'ollamaModel',
@@ -722,13 +896,20 @@ async function resolveAIConfig(overrides = {}) {
     overrides.autoFallback !== undefined
       ? Boolean(overrides.autoFallback)
       : stored.autoFallbackGemini !== false;
+  const autoCascade =
+    overrides.autoCascade !== undefined
+      ? Boolean(overrides.autoCascade)
+      : stored.autoCascadeProviders !== false;
 
   return {
     provider,
     apiKeys: parseKeyList(overrides.apiKey ?? stored.userApiKey),
     geminiModel: (overrides.model ?? stored.geminiModel ?? DEFAULT_MODEL).trim() || DEFAULT_MODEL,
     autoFallback,
-    groqApiKey: (overrides.groqApiKey ?? (provider === 'groq' ? overrides.apiKey : undefined) ?? stored.groqApiKey ?? '').trim(),
+    autoCascade,
+    groqApiKeys: parseKeyList(
+      overrides.groqApiKey ?? (provider === 'groq' ? overrides.apiKey : undefined) ?? stored.groqApiKey
+    ),
     groqModel: (overrides.groqModel ?? (provider === 'groq' ? overrides.model : undefined) ?? stored.groqModel ?? DEFAULT_GROQ_MODEL).trim() || DEFAULT_GROQ_MODEL,
     ollamaModel: (overrides.ollamaModel ?? (provider === 'ollama' ? overrides.model : undefined) ?? stored.ollamaModel ?? '').trim(),
     customEndpoint: (overrides.endpoint ?? stored.customEndpoint ?? '').trim(),
@@ -737,48 +918,110 @@ async function resolveAIConfig(overrides = {}) {
   };
 }
 
+async function solveViaBackupCascade({ cfg, prompt, errors }) {
+  if (cfg.groqApiKeys?.length > 0 && cfg.provider !== 'groq') {
+    try {
+      const { text } = await callGroqWithPool({
+        apiKeys: cfg.groqApiKeys,
+        model: cfg.groqModel,
+        prompt,
+      });
+      return parseJsonArrayFromModel(text);
+    } catch (err) {
+      errors.push(err.message);
+    }
+  }
+
+  if (cfg.apiKeys?.length > 0 && cfg.provider !== 'gemini') {
+    try {
+      const { text } = await callGeminiWithFallback({
+        prompt,
+        apiKeys: cfg.apiKeys,
+        primaryModel: cfg.geminiModel,
+        autoFallback: cfg.autoFallback,
+      });
+      return parseJsonArrayFromModel(text);
+    } catch (err) {
+      errors.push(err.message);
+    }
+  }
+
+  try {
+    const { text } = await callChromeBuiltinAI(prompt);
+    return parseJsonArrayFromModel(text);
+  } catch (err) {
+    errors.push(err.message);
+  }
+
+  try {
+    const { text } = await callLocalOllama({ prompt, preferredModel: cfg.ollamaModel });
+    return parseJsonArrayFromModel(text);
+  } catch (err) {
+    errors.push(err.message);
+  }
+
+  try {
+    const { text } = await callKeylessPublicAI({ prompt });
+    return parseJsonArrayFromModel(text);
+  } catch (err) {
+    errors.push(err.message);
+  }
+
+  return null;
+}
+
 async function getAIResponse(questionsArray, courseContext, instructionsContext) {
+  const { cached, missing } = await lookupCachedAnswers(questionsArray);
+  if (missing.length === 0) {
+    return { answers: cached };
+  }
+
   const cfg = await resolveAIConfig();
-  const prompt = buildQuizPrompt(questionsArray, courseContext, instructionsContext);
+  const prompt = buildQuizPrompt(missing, courseContext, instructionsContext);
+  const fullPrompt =
+    cached.length > 0 ? buildQuizPrompt(questionsArray, courseContext, instructionsContext) : prompt;
+
+  const finalize = async (newAnswers) => {
+    await storeCachedAnswers(missing, newAnswers);
+    const merged = [...cached, ...newAnswers].sort(
+      (a, b) => a.questionNumber - b.questionNumber
+    );
+    return { answers: merged };
+  };
 
   if (cfg.provider === 'manual') {
-    return { needManualPaste: true, prompt, reason: 'No-Key Prompt Bridge selected.' };
+    return { needManualPaste: true, prompt: fullPrompt, reason: 'No-Key Prompt Bridge selected.' };
   }
+
+  const errors = [];
 
   if (cfg.provider === 'pollinations') {
     try {
       const { text } = await callKeylessPublicAI({ prompt });
-      return { answers: parseJsonArrayFromModel(text) };
+      return finalize(parseJsonArrayFromModel(text));
     } catch (err) {
-      return { needManualPaste: true, prompt, reason: err.message };
+      errors.push(err.message);
     }
-  }
-
-  if (cfg.provider === 'ollama') {
+  } else if (cfg.provider === 'ollama') {
     try {
       const { text } = await callLocalOllama({ prompt, preferredModel: cfg.ollamaModel });
-      return { answers: parseJsonArrayFromModel(text) };
+      return finalize(parseJsonArrayFromModel(text));
     } catch (err) {
-      return { needManualPaste: true, prompt, reason: err.message };
+      errors.push(err.message);
     }
-  }
-
-  if (cfg.provider === 'groq') {
+  } else if (cfg.provider === 'groq') {
     try {
-      if (!cfg.groqApiKey) throw new Error('Groq API key is missing.');
-      const { text } = await callOpenAICompatible({
-        endpoint: GROQ_ENDPOINT,
-        apiKey: cfg.groqApiKey,
+      if (!cfg.groqApiKeys?.length) throw new Error('Groq API key is missing.');
+      const { text } = await callGroqWithPool({
+        apiKeys: cfg.groqApiKeys,
         model: cfg.groqModel,
         prompt,
       });
-      return { answers: parseJsonArrayFromModel(text) };
+      return finalize(parseJsonArrayFromModel(text));
     } catch (err) {
-      return { needManualPaste: true, prompt, reason: err.message };
+      errors.push(err.message);
     }
-  }
-
-  if (cfg.provider === 'custom') {
+  } else if (cfg.provider === 'custom') {
     try {
       if (!cfg.customEndpoint || !cfg.customModel) {
         throw new Error('Custom AI endpoint and model are required.');
@@ -789,84 +1032,49 @@ async function getAIResponse(questionsArray, courseContext, instructionsContext)
         model: cfg.customModel,
         prompt,
       });
-      return { answers: parseJsonArrayFromModel(text) };
+      return finalize(parseJsonArrayFromModel(text));
     } catch (err) {
-      return { needManualPaste: true, prompt, reason: err.message };
+      errors.push(err.message);
     }
-  }
-
-  if (cfg.provider === 'gemini') {
+  } else if (cfg.provider === 'gemini') {
     try {
-      if (!cfg.apiKeys || cfg.apiKeys.length === 0) {
-        throw new Error('Gemini API key is missing.');
+      if (!cfg.apiKeys?.length) throw new Error('Gemini API key is missing.');
+      const { text } = await callGeminiWithFallback({
+        prompt,
+        apiKeys: cfg.apiKeys,
+        primaryModel: cfg.geminiModel,
+        autoFallback: cfg.autoFallback,
+      });
+      return finalize(parseJsonArrayFromModel(text));
+    } catch (err) {
+      errors.push(err.message);
+    }
+  } else {
+    // Provider === 'auto'
+    if (cfg.apiKeys?.length > 0) {
+      try {
+        const { text } = await callGeminiWithFallback({
+          prompt,
+          apiKeys: cfg.apiKeys,
+          primaryModel: cfg.geminiModel,
+          autoFallback: cfg.autoFallback,
+        });
+        return finalize(parseJsonArrayFromModel(text));
+      } catch (err) {
+        errors.push(err.message);
       }
-      const { text } = await callGeminiWithFallback({
-        prompt,
-        apiKeys: cfg.apiKeys,
-        primaryModel: cfg.geminiModel,
-        autoFallback: cfg.autoFallback,
-      });
-      return { answers: parseJsonArrayFromModel(text) };
-    } catch (err) {
-      return { needManualPaste: true, prompt, reason: err.message };
     }
   }
 
-  // Provider === 'auto' (No API Key required): optional saved key -> Chrome Built-in AI -> Local Ollama -> Manual Prompt Bridge
-  const errors = [];
-  if (cfg.apiKeys?.length > 0) {
-    try {
-      const { text } = await callGeminiWithFallback({
-        prompt,
-        apiKeys: cfg.apiKeys,
-        primaryModel: cfg.geminiModel,
-        autoFallback: cfg.autoFallback,
-      });
-      return { answers: parseJsonArrayFromModel(text) };
-    } catch (err) {
-      errors.push(err.message);
-    }
-  }
-
-  if (cfg.groqApiKey) {
-    try {
-      const { text } = await callOpenAICompatible({
-        endpoint: GROQ_ENDPOINT,
-        apiKey: cfg.groqApiKey,
-        model: cfg.groqModel,
-        prompt,
-      });
-      return { answers: parseJsonArrayFromModel(text) };
-    } catch (err) {
-      errors.push(err.message);
-    }
-  }
-
-  try {
-    const { text } = await callChromeBuiltinAI(prompt);
-    return { answers: parseJsonArrayFromModel(text) };
-  } catch (err) {
-    errors.push(err.message);
-  }
-
-  try {
-    const { text } = await callLocalOllama({ prompt, preferredModel: cfg.ollamaModel });
-    return { answers: parseJsonArrayFromModel(text) };
-  } catch (err) {
-    errors.push(err.message);
-  }
-
-  try {
-    const { text } = await callKeylessPublicAI({ prompt });
-    return { answers: parseJsonArrayFromModel(text) };
-  } catch (err) {
-    errors.push(err.message);
+  if (cfg.provider === 'auto' || cfg.autoCascade) {
+    const cascaded = await solveViaBackupCascade({ cfg, prompt, errors });
+    if (cascaded) return finalize(cascaded);
   }
 
   return {
     needManualPaste: true,
-    prompt,
-    reason: errors[errors.length - 1] || 'No automatic local/cloud AI active — use No-Key Prompt Bridge.',
+    prompt: fullPrompt,
+    reason: errors[errors.length - 1] || 'All configured AI keys/backups unavailable — use No-Key Prompt Bridge.',
   };
 }
 
@@ -892,6 +1100,29 @@ async function testApiConnection(overrides = {}) {
   }
 
   if (cfg.provider === 'auto') {
+    if (cfg.apiKeys?.length > 0) {
+      try {
+        const { modelUsed } = await callGeminiWithFallback({
+          prompt: 'Reply with OK',
+          apiKeys: cfg.apiKeys,
+          primaryModel: cfg.geminiModel,
+          autoFallback: cfg.autoFallback,
+          maxOutputTokens: 8,
+        });
+        return { ok: true, model: `Gemini (${modelUsed}) · ${cfg.apiKeys.length} key(s)` };
+      } catch (_) {}
+    }
+    if (cfg.groqApiKeys?.length > 0) {
+      try {
+        const { modelUsed } = await callGroqWithPool({
+          apiKeys: cfg.groqApiKeys,
+          model: cfg.groqModel,
+          prompt: 'Reply with OK',
+          maxTokens: 8,
+        });
+        return { ok: true, model: `Groq (${modelUsed}) · ${cfg.groqApiKeys.length} key(s)` };
+      } catch (_) {}
+    }
     try {
       const { modelUsed } = await callChromeBuiltinAI('Reply with OK');
       return { ok: true, model: modelUsed };
@@ -904,18 +1135,6 @@ async function testApiConnection(overrides = {}) {
       });
       return { ok: true, model: modelUsed };
     } catch (_) {}
-    if (cfg.apiKeys?.length > 0) {
-      try {
-        const { modelUsed } = await callGeminiWithFallback({
-          prompt: 'Reply with OK',
-          apiKeys: cfg.apiKeys,
-          primaryModel: cfg.geminiModel,
-          autoFallback: cfg.autoFallback,
-          maxOutputTokens: 8,
-        });
-        return { ok: true, model: `Gemini (${modelUsed})` };
-      } catch (_) {}
-    }
     try {
       const { modelUsed } = await callKeylessPublicAI({ prompt: 'Reply with OK', maxTokens: 8 });
       return { ok: true, model: modelUsed };
@@ -927,15 +1146,14 @@ async function testApiConnection(overrides = {}) {
   }
 
   if (cfg.provider === 'groq') {
-    if (!cfg.groqApiKey) throw new Error('Please enter a Groq API key first.');
-    const { modelUsed } = await callOpenAICompatible({
-      endpoint: GROQ_ENDPOINT,
-      apiKey: cfg.groqApiKey,
+    if (!cfg.groqApiKeys?.length) throw new Error('Please enter at least one Groq API key first.');
+    const { modelUsed } = await callGroqWithPool({
+      apiKeys: cfg.groqApiKeys,
       model: cfg.groqModel,
       prompt: 'Reply with OK',
       maxTokens: 8,
     });
-    return { ok: true, model: `Groq (${modelUsed})` };
+    return { ok: true, model: `Groq (${modelUsed}) · ${cfg.groqApiKeys.length} key(s)` };
   }
 
   if (cfg.provider === 'custom') {
@@ -953,7 +1171,7 @@ async function testApiConnection(overrides = {}) {
   }
 
   if (!cfg.apiKeys || cfg.apiKeys.length === 0) {
-    throw new Error('Please enter a Gemini API key first.');
+    throw new Error('Please enter at least one Gemini API key first.');
   }
 
   const { modelUsed } = await callGeminiWithFallback({
@@ -963,7 +1181,34 @@ async function testApiConnection(overrides = {}) {
     autoFallback: cfg.autoFallback,
     maxOutputTokens: 8,
   });
-  return { ok: true, model: `Gemini (${modelUsed})` };
+  return { ok: true, model: `Gemini (${modelUsed}) · ${cfg.apiKeys.length} key(s)` };
+}
+
+async function getPoolStatus() {
+  const cfg = await resolveAIConfig();
+  const cooldowns = await loadKeyCooldowns();
+  const { aiAnswerCache = {} } = await chrome.storage.local.get(['aiAnswerCache']);
+  const now = Date.now();
+
+  let geminiCooling = 0;
+  for (const key of cfg.apiKeys) {
+    const fp = keyFingerprint('gemini', key, cfg.geminiModel);
+    if (cooldowns[fp] && cooldowns[fp] > now) geminiCooling += 1;
+  }
+
+  let groqCooling = 0;
+  for (const key of cfg.groqApiKeys) {
+    const fp = keyFingerprint('groq', key, cfg.groqModel);
+    if (cooldowns[fp] && cooldowns[fp] > now) groqCooling += 1;
+  }
+
+  return {
+    geminiTotal: cfg.apiKeys.length,
+    geminiCooling,
+    groqTotal: cfg.groqApiKeys.length,
+    groqCooling,
+    cacheCount: Object.keys(aiAnswerCache).length,
+  };
 }
 
 chrome.runtime.onMessage.addListener((request, _sender, sendResponse) => {
@@ -994,6 +1239,20 @@ chrome.runtime.onMessage.addListener((request, _sender, sendResponse) => {
     })
       .then((res) => sendResponse(res))
       .catch((error) => sendResponse({ ok: false, error: error.message || 'Connection test failed.' }));
+    return true;
+  }
+
+  if (request.action === 'getPoolStatus') {
+    getPoolStatus()
+      .then((status) => sendResponse({ ok: true, status }))
+      .catch(() => sendResponse({ ok: false }));
+    return true;
+  }
+
+  if (request.action === 'resetPoolAndCache') {
+    chrome.storage.local.set({ keyCooldowns: {}, keyPointers: {}, aiAnswerCache: {} }, () => {
+      sendResponse({ ok: true });
+    });
     return true;
   }
 

@@ -583,12 +583,45 @@ document.getElementById('btn-apply-pasted-json').addEventListener('click', async
 
 // ===== SETTINGS =====
 
+function countKeys(raw) {
+  return Array.from(
+    new Set(
+      String(raw || '')
+        .split(/[\n,;]+/)
+        .map((k) => k.trim())
+        .filter(Boolean)
+    )
+  ).length;
+}
+
+function updateKeyCountBadges() {
+  const gCount = countKeys(document.getElementById('input-api-key').value);
+  const qCount = countKeys(document.getElementById('input-groq-key').value);
+  document.getElementById('lbl-gemini-key-count').textContent = `(${gCount} key${gCount === 1 ? '' : 's'} · 1 per line)`;
+  document.getElementById('lbl-groq-key-count').textContent = `(${qCount} key${qCount === 1 ? '' : 's'} · 1 per line)`;
+}
+
+function refreshPoolStatus() {
+  chrome.runtime.sendMessage({ action: 'getPoolStatus' }, (res) => {
+    if (chrome.runtime.lastError || !res?.ok) return;
+    const s = res.status;
+    const gActive = Math.max(0, s.geminiTotal - s.geminiCooling);
+    const qActive = Math.max(0, s.groqTotal - s.groqCooling);
+    document.getElementById('lbl-pool-status').textContent =
+      `Gemini ${gActive}/${s.geminiTotal} · Groq ${qActive}/${s.groqTotal} · Cached ${s.cacheCount}`;
+  });
+}
+
 function toggleProviderPanels(provider) {
   document.getElementById('settings-auto').classList.toggle('hidden', provider !== 'auto');
   document.getElementById('settings-ollama').classList.toggle('hidden', provider !== 'ollama');
   document.getElementById('settings-manual').classList.toggle('hidden', provider !== 'manual');
-  document.getElementById('settings-gemini').classList.toggle('hidden', provider !== 'gemini');
-  document.getElementById('settings-groq').classList.toggle('hidden', provider !== 'groq');
+  document
+    .getElementById('settings-gemini')
+    .classList.toggle('hidden', provider !== 'gemini' && provider !== 'auto');
+  document
+    .getElementById('settings-groq')
+    .classList.toggle('hidden', provider !== 'groq' && provider !== 'auto');
   document.getElementById('settings-custom').classList.toggle('hidden', provider !== 'custom');
 }
 
@@ -603,7 +636,7 @@ function getSelectedModel() {
 function updateActiveModelLabel({ provider, geminiModel, groqModel, ollamaModel, customModel }) {
   const label =
     provider === 'auto'
-      ? 'Auto (No API Key Needed)'
+      ? 'Auto (Multi-Key + No-Key)'
       : provider === 'pollinations'
       ? 'Free Keyless Cloud AI'
       : provider === 'ollama'
@@ -625,6 +658,7 @@ function loadSettings() {
       'userApiKey',
       'geminiModel',
       'autoFallbackGemini',
+      'autoCascadeProviders',
       'groqApiKey',
       'groqModel',
       'ollamaModel',
@@ -655,6 +689,7 @@ function loadSettings() {
       }
 
       document.getElementById('chk-auto-fallback').checked = data.autoFallbackGemini !== false;
+      document.getElementById('chk-auto-cascade').checked = data.autoCascadeProviders !== false;
       if (data.groqApiKey) document.getElementById('input-groq-key').value = data.groqApiKey;
       if (data.groqModel) document.getElementById('input-groq-model').value = data.groqModel;
       if (data.ollamaModel) document.getElementById('input-ollama-model').value = data.ollamaModel;
@@ -662,6 +697,8 @@ function loadSettings() {
       if (data.customApiKey) document.getElementById('input-custom-api-key').value = data.customApiKey;
       if (data.customModel) document.getElementById('input-custom-provider-model').value = data.customModel;
 
+      updateKeyCountBadges();
+      refreshPoolStatus();
       updateActiveModelLabel({
         provider,
         geminiModel: model,
@@ -673,6 +710,9 @@ function loadSettings() {
   );
 }
 
+document.getElementById('input-api-key').addEventListener('input', updateKeyCountBadges);
+document.getElementById('input-groq-key').addEventListener('input', updateKeyCountBadges);
+
 document.getElementById('select-provider').addEventListener('change', (e) => {
   toggleProviderPanels(e.target.value);
 });
@@ -683,10 +723,19 @@ document.getElementById('select-model').addEventListener('change', (e) => {
 });
 
 document.getElementById('btn-toggle-key').addEventListener('click', (e) => {
-  const input = document.getElementById('input-api-key');
-  const isPwd = input.type === 'password';
-  input.type = isPwd ? 'text' : 'password';
-  e.target.textContent = isPwd ? 'Hide' : 'Show';
+  const geminiBox = document.getElementById('input-api-key');
+  const groqBox = document.getElementById('input-groq-key');
+  const isMasked = geminiBox.classList.toggle('masked');
+  groqBox.classList.toggle('masked', isMasked);
+  e.target.textContent = isMasked ? 'Show Keys' : 'Hide Keys';
+});
+
+document.getElementById('btn-reset-pool').addEventListener('click', () => {
+  chrome.runtime.sendMessage({ action: 'resetPoolAndCache' }, () => {
+    if (chrome.runtime.lastError) return;
+    refreshPoolStatus();
+    showAlert('success', 'Reset all key cooldowns and answer cache.');
+  });
 });
 
 document.getElementById('btn-save-settings').addEventListener('click', () => {
@@ -694,6 +743,7 @@ document.getElementById('btn-save-settings').addEventListener('click', () => {
   const userApiKey = document.getElementById('input-api-key').value.trim();
   const geminiModel = getSelectedModel();
   const autoFallbackGemini = document.getElementById('chk-auto-fallback').checked;
+  const autoCascadeProviders = document.getElementById('chk-auto-cascade').checked;
   const groqApiKey = document.getElementById('input-groq-key').value.trim();
   const groqModel = document.getElementById('input-groq-model').value.trim() || 'llama-3.3-70b-versatile';
   const ollamaModel = document.getElementById('input-ollama-model').value.trim();
@@ -707,6 +757,7 @@ document.getElementById('btn-save-settings').addEventListener('click', () => {
       userApiKey,
       geminiModel,
       autoFallbackGemini,
+      autoCascadeProviders,
       groqApiKey,
       groqModel,
       ollamaModel,
@@ -715,6 +766,8 @@ document.getElementById('btn-save-settings').addEventListener('click', () => {
       customModel,
     },
     () => {
+      updateKeyCountBadges();
+      refreshPoolStatus();
       updateActiveModelLabel({
         provider: aiProvider,
         geminiModel,
@@ -743,11 +796,20 @@ document.getElementById('btn-test-key').addEventListener('click', () => {
       provider,
       model: document.getElementById('input-ollama-model').value.trim(),
     };
-  } else if (provider === 'manual' || provider === 'auto' || provider === 'pollinations') {
+  } else if (provider === 'manual' || provider === 'pollinations') {
     payload = {
       action: 'testGeminiKey',
       provider,
-      model: document.getElementById('input-ollama-model').value.trim(),
+    };
+  } else if (provider === 'auto') {
+    payload = {
+      action: 'testGeminiKey',
+      provider: 'auto',
+      apiKey: document.getElementById('input-api-key').value.trim(),
+      groqApiKey: document.getElementById('input-groq-key').value.trim(),
+      model: getSelectedModel(),
+      groqModel: document.getElementById('input-groq-model').value.trim() || 'llama-3.3-70b-versatile',
+      autoFallback: document.getElementById('chk-auto-fallback').checked,
     };
   } else if (provider === 'groq') {
     payload = {
@@ -775,7 +837,8 @@ document.getElementById('btn-test-key').addEventListener('click', () => {
   }
 
   chrome.runtime.sendMessage(payload, (res) => {
-    setLoading('btn-test-key', false, 'Test Key');
+    setLoading('btn-test-key', false, 'Test Pool');
+    refreshPoolStatus();
     if (chrome.runtime.lastError) {
       showAlert('error', chrome.runtime.lastError.message);
       return;
