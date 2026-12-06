@@ -132,7 +132,7 @@
           </div>
         </div>
       </div>
-      <p class="hint">Requires an enrolled course. External cloud labs/peer reviews are flagged for manual step; certificates require Coursera eligibility.</p>
+      <p class="hint">Works without an API key! Uses local AI (Ollama / Chrome AI) or the No-Key Prompt Bridge for quizzes.</p>
     </section>
 
     <!-- TAB 2: AI QUIZ SOLVER -->
@@ -171,6 +171,17 @@
           </div>
           <pre id="extracted-pre"></pre>
         </div>
+
+        <div class="card stack">
+          <div class="field">
+            <label for="input-paste-json">Paste AI JSON Answers (No API Key)</label>
+            <textarea id="input-paste-json" rows="3" placeholder='[{"questionNumber":1,"correctOptions":["..."]}]' style="width:100%; border-radius:8px; border:1px solid var(--border); background:var(--bg); color:var(--text); padding:8px; font-family:ui-monospace,monospace; font-size:11px; resize:vertical;"></textarea>
+          </div>
+          <button id="btn-apply-pasted-json" class="btn btn-magic btn-sm" style="width:100%;">
+            <span class="spinner"></span>
+            <span class="btn-label">Apply Pasted JSON Answers</span>
+          </button>
+        </div>
       </div>
     </section>
 
@@ -207,10 +218,32 @@
         <div class="field">
           <label for="select-provider">AI Provider</label>
           <select id="select-provider">
-            <option value="gemini">Google Gemini (Auto-Fallback)</option>
-            <option value="groq">Groq (Fast Free Tier)</option>
+            <option value="auto">Auto — No API Key Needed (Recommended)</option>
+            <option value="ollama">Local Ollama (100% Offline, No Key)</option>
+            <option value="manual">No-Key Prompt Bridge (ChatGPT / Gemini Web)</option>
+            <option value="gemini">Google Gemini (API Key)</option>
+            <option value="groq">Groq (API Key)</option>
             <option value="custom">OpenRouter / Custom OpenAI-Compatible</option>
           </select>
+        </div>
+
+        <!-- Auto / No-Key info -->
+        <div id="settings-auto" class="stack">
+          <p class="hint" style="text-align:left;">Tries any saved key → Chrome Built-in AI → Local Ollama (<code>localhost:11434</code>) → No-Key Prompt Bridge overlay on the page.</p>
+        </div>
+
+        <!-- Ollama Settings -->
+        <div id="settings-ollama" class="stack hidden">
+          <div class="field">
+            <label for="input-ollama-model">Local Ollama Model <span class="hint-inline">(blank = auto-detect)</span></label>
+            <input type="text" id="input-ollama-model" placeholder="e.g. llama3 (auto-detects installed models)" autocomplete="off" />
+          </div>
+          <p class="hint" style="text-align:left;">If Ollama returns 403 CORS, start it with: <code>OLLAMA_ORIGINS="*" ollama serve</code></p>
+        </div>
+
+        <!-- Manual Prompt Bridge info -->
+        <div id="settings-manual" class="stack hidden">
+          <p class="hint" style="text-align:left;">Opens a floating card on each quiz so you can 1-click copy questions into ChatGPT/Gemini Web and paste the JSON reply back — zero API key required.</p>
         </div>
 
         <!-- Gemini Settings -->
@@ -288,7 +321,7 @@
     </section>
 
     <footer class="footer">
-      Coursera Full Kit v1.4 &middot; Local session &amp; user-provided AI key only
+      Coursera Full Kit v1.5 &middot; Works without API key
     </footer>
   </div>
 

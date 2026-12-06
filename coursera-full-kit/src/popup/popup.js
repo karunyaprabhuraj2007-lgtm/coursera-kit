@@ -521,9 +521,44 @@ document.getElementById('btn-load-syllabus').addEventListener('click', async () 
   }
 });
 
+document.getElementById('btn-apply-pasted-json').addEventListener('click', async () => {
+  hideAlert();
+  const rawJson = document.getElementById('input-paste-json').value.trim();
+  if (!rawJson) {
+    showAlert('error', 'Paste a JSON array of answers first.');
+    return;
+  }
+  const autoSubmit = document.getElementById('chk-quiz-auto-submit').checked;
+  setLoading('btn-apply-pasted-json', true, 'Applying...');
+  try {
+    const { response } = await sendToActiveTab({
+      action: 'applyRawJsonAnswers',
+      rawJson,
+      autoSubmit,
+    });
+    if (response?.success) {
+      showAlert(
+        'success',
+        response.submitted
+          ? `Applied ${response.applied} answer(s) & submitted!`
+          : `Applied ${response.applied} answer(s)!`
+      );
+    } else {
+      showAlert('error', response?.error || 'Could not apply pasted JSON.');
+    }
+  } catch (err) {
+    showAlert('error', err.message);
+  } finally {
+    setLoading('btn-apply-pasted-json', false, 'Apply Pasted JSON Answers');
+  }
+});
+
 // ===== SETTINGS =====
 
 function toggleProviderPanels(provider) {
+  document.getElementById('settings-auto').classList.toggle('hidden', provider !== 'auto');
+  document.getElementById('settings-ollama').classList.toggle('hidden', provider !== 'ollama');
+  document.getElementById('settings-manual').classList.toggle('hidden', provider !== 'manual');
   document.getElementById('settings-gemini').classList.toggle('hidden', provider !== 'gemini');
   document.getElementById('settings-groq').classList.toggle('hidden', provider !== 'groq');
   document.getElementById('settings-custom').classList.toggle('hidden', provider !== 'custom');
@@ -537,9 +572,15 @@ function getSelectedModel() {
   return select.value;
 }
 
-function updateActiveModelLabel({ provider, geminiModel, groqModel, customModel }) {
+function updateActiveModelLabel({ provider, geminiModel, groqModel, ollamaModel, customModel }) {
   const label =
-    provider === 'groq'
+    provider === 'auto'
+      ? 'Auto (No API Key Needed)'
+      : provider === 'ollama'
+      ? `Ollama: ${ollamaModel || 'auto-detect'}`
+      : provider === 'manual'
+      ? 'No-Key Prompt Bridge'
+      : provider === 'groq'
       ? `Groq: ${groqModel || 'llama-3.3-70b-versatile'}`
       : provider === 'custom'
       ? `Custom: ${customModel || '--'}`
@@ -556,12 +597,13 @@ function loadSettings() {
       'autoFallbackGemini',
       'groqApiKey',
       'groqModel',
+      'ollamaModel',
       'customEndpoint',
       'customApiKey',
       'customModel',
     ],
     (data) => {
-      const provider = data.aiProvider || 'gemini';
+      const provider = data.aiProvider || 'auto';
       document.getElementById('select-provider').value = provider;
       toggleProviderPanels(provider);
 
@@ -585,6 +627,7 @@ function loadSettings() {
       document.getElementById('chk-auto-fallback').checked = data.autoFallbackGemini !== false;
       if (data.groqApiKey) document.getElementById('input-groq-key').value = data.groqApiKey;
       if (data.groqModel) document.getElementById('input-groq-model').value = data.groqModel;
+      if (data.ollamaModel) document.getElementById('input-ollama-model').value = data.ollamaModel;
       if (data.customEndpoint) document.getElementById('input-custom-endpoint').value = data.customEndpoint;
       if (data.customApiKey) document.getElementById('input-custom-api-key').value = data.customApiKey;
       if (data.customModel) document.getElementById('input-custom-provider-model').value = data.customModel;
@@ -593,6 +636,7 @@ function loadSettings() {
         provider,
         geminiModel: model,
         groqModel: data.groqModel,
+        ollamaModel: data.ollamaModel,
         customModel: data.customModel,
       });
     }
@@ -622,6 +666,7 @@ document.getElementById('btn-save-settings').addEventListener('click', () => {
   const autoFallbackGemini = document.getElementById('chk-auto-fallback').checked;
   const groqApiKey = document.getElementById('input-groq-key').value.trim();
   const groqModel = document.getElementById('input-groq-model').value.trim() || 'llama-3.3-70b-versatile';
+  const ollamaModel = document.getElementById('input-ollama-model').value.trim();
   const customEndpoint = document.getElementById('input-custom-endpoint').value.trim();
   const customApiKey = document.getElementById('input-custom-api-key').value.trim();
   const customModel = document.getElementById('input-custom-provider-model').value.trim();
@@ -634,12 +679,19 @@ document.getElementById('btn-save-settings').addEventListener('click', () => {
       autoFallbackGemini,
       groqApiKey,
       groqModel,
+      ollamaModel,
       customEndpoint,
       customApiKey,
       customModel,
     },
     () => {
-      updateActiveModelLabel({ provider: aiProvider, geminiModel, groqModel, customModel });
+      updateActiveModelLabel({
+        provider: aiProvider,
+        geminiModel,
+        groqModel,
+        ollamaModel,
+        customModel,
+      });
       const status = document.getElementById('settings-status');
       status.textContent = 'Saved!';
       setTimeout(() => {
@@ -655,7 +707,19 @@ document.getElementById('btn-test-key').addEventListener('click', () => {
   const provider = document.getElementById('select-provider').value;
 
   let payload;
-  if (provider === 'groq') {
+  if (provider === 'ollama') {
+    payload = {
+      action: 'testGeminiKey',
+      provider,
+      model: document.getElementById('input-ollama-model').value.trim(),
+    };
+  } else if (provider === 'manual' || provider === 'auto') {
+    payload = {
+      action: 'testGeminiKey',
+      provider,
+      model: document.getElementById('input-ollama-model').value.trim(),
+    };
+  } else if (provider === 'groq') {
     payload = {
       action: 'testGeminiKey',
       provider,

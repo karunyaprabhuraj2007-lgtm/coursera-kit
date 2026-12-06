@@ -289,6 +289,14 @@
       return true;
     }
 
+    if (message.action === 'applyRawJsonAnswers') {
+      root.quiz
+        .applyRawJsonAnswers(message.rawJson, { autoSubmit: Boolean(message.autoSubmit) })
+        .then((res) => sendResponse(res))
+        .catch((err) => sendResponse({ success: false, error: err.message }));
+      return true;
+    }
+
     if (message.action === 'getDomItemLinks') {
       sendResponse({ links: root.api?.getDomLinkObject() || {} });
       return false;

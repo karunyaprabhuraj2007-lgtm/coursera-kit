@@ -146,17 +146,6 @@ async function runFullCourseMode({ tabId, courseInput, autoSubmit = true, quizze
     } catch (_) {}
   }, 15000);
 
-  const cfg = await resolveAIConfig();
-  const hasCreds =
-    (cfg.provider === 'gemini' && cfg.apiKeys?.length > 0) ||
-    (cfg.provider === 'groq' && Boolean(cfg.apiKey)) ||
-    (cfg.provider === 'custom' && Boolean(cfg.endpoint && cfg.model));
-  if (!hasCreds) {
-    throw new Error(
-      'AI provider credentials are missing. Configure Gemini, Groq, or Custom AI in Settings first.'
-    );
-  }
-
   const targetSlug = extractCourseSlug(courseInput);
   if (courseInput && courseInput.trim() && !targetSlug) {
     throw new Error('Invalid Coursera course URL or slug. Use https://www.coursera.org/learn/<course-slug>.');
@@ -604,6 +593,76 @@ function parseKeyList(raw) {
     .filter(Boolean);
 }
 
+async function callChromeBuiltinAI(prompt) {
+  const api = self.LanguageModel || self.ai?.languageModel;
+  if (!api) {
+    throw new Error('Chrome Built-in AI is not available in this browser.');
+  }
+  const availability = api.availability ? await api.availability() : (await api.capabilities?.())?.available;
+  if (availability === 'unavailable' || availability === 'no') {
+    throw new Error('Chrome Built-in AI model is not downloaded.');
+  }
+  const session = await api.create({ temperature: 0.1 });
+  try {
+    const text = await session.prompt(prompt);
+    return { text, modelUsed: 'Chrome Built-in AI' };
+  } finally {
+    session.destroy?.();
+  }
+}
+
+async function discoverOllamaBaseAndModels() {
+  const bases = ['http://127.0.0.1:11434', 'http://localhost:11434'];
+  for (const base of bases) {
+    try {
+      const res = await fetch(`${base}/api/tags`);
+      if (!res.ok) continue;
+      const data = await res.json().catch(() => ({}));
+      const models = (data.models || []).map((m) => m.name).filter(Boolean);
+      return { base, models };
+    } catch (_) {
+      // Try next base
+    }
+  }
+  return null;
+}
+
+async function callLocalOllama({ prompt, preferredModel, maxTokens }) {
+  const discovered = await discoverOllamaBaseAndModels();
+  if (!discovered || discovered.models.length === 0) {
+    throw new Error('Local Ollama server is not running or has no models.');
+  }
+
+  const model =
+    (preferredModel && discovered.models.find((m) => m === preferredModel || m.startsWith(preferredModel))) ||
+    discovered.models.find((m) => /llama3|qwen|mistral|gemma/i.test(m)) ||
+    discovered.models[0];
+
+  const body = {
+    model,
+    temperature: 0.1,
+    messages: [{ role: 'user', content: prompt }],
+  };
+  if (maxTokens) body.max_tokens = maxTokens;
+
+  const response = await fetch(`${discovered.base}/v1/chat/completions`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body),
+  });
+
+  if (response.status === 403) {
+    throw new Error('Ollama blocked extension origin (run with OLLAMA_ORIGINS="*").');
+  }
+  const data = await response.json().catch(() => ({}));
+  if (!response.ok) {
+    throw new Error(data?.error?.message || `Ollama HTTP ${response.status}`);
+  }
+  const text = data?.choices?.[0]?.message?.content;
+  if (!text) throw new Error('Ollama returned an empty response.');
+  return { text, modelUsed: `Ollama (${model})` };
+}
+
 async function resolveAIConfig(overrides = {}) {
   const stored = await chrome.storage.local.get([
     'aiProvider',
@@ -612,40 +671,29 @@ async function resolveAIConfig(overrides = {}) {
     'autoFallbackGemini',
     'groqApiKey',
     'groqModel',
+    'ollamaModel',
     'customEndpoint',
     'customApiKey',
     'customModel',
   ]);
 
-  const provider = overrides.provider || stored.aiProvider || 'gemini';
+  const provider = overrides.provider || stored.aiProvider || 'auto';
   const autoFallback =
     overrides.autoFallback !== undefined
       ? Boolean(overrides.autoFallback)
       : stored.autoFallbackGemini !== false;
 
-  if (provider === 'groq') {
-    return {
-      provider: 'groq',
-      apiKey: (overrides.apiKey ?? stored.groqApiKey ?? '').trim(),
-      model: (overrides.model ?? stored.groqModel ?? DEFAULT_GROQ_MODEL).trim() || DEFAULT_GROQ_MODEL,
-      endpoint: GROQ_ENDPOINT,
-    };
-  }
-
-  if (provider === 'custom') {
-    return {
-      provider: 'custom',
-      apiKey: (overrides.apiKey ?? stored.customApiKey ?? '').trim(),
-      model: (overrides.model ?? stored.customModel ?? '').trim(),
-      endpoint: (overrides.endpoint ?? stored.customEndpoint ?? '').trim(),
-    };
-  }
-
   return {
-    provider: 'gemini',
+    provider,
     apiKeys: parseKeyList(overrides.apiKey ?? stored.userApiKey),
-    model: (overrides.model ?? stored.geminiModel ?? DEFAULT_MODEL).trim() || DEFAULT_MODEL,
+    geminiModel: (overrides.model ?? stored.geminiModel ?? DEFAULT_MODEL).trim() || DEFAULT_MODEL,
     autoFallback,
+    groqApiKey: (overrides.groqApiKey ?? (provider === 'groq' ? overrides.apiKey : undefined) ?? stored.groqApiKey ?? '').trim(),
+    groqModel: (overrides.groqModel ?? (provider === 'groq' ? overrides.model : undefined) ?? stored.groqModel ?? DEFAULT_GROQ_MODEL).trim() || DEFAULT_GROQ_MODEL,
+    ollamaModel: (overrides.ollamaModel ?? (provider === 'ollama' ? overrides.model : undefined) ?? stored.ollamaModel ?? '').trim(),
+    customEndpoint: (overrides.endpoint ?? stored.customEndpoint ?? '').trim(),
+    customApiKey: (overrides.customApiKey ?? (provider === 'custom' ? overrides.apiKey : undefined) ?? stored.customApiKey ?? '').trim(),
+    customModel: (overrides.customModel ?? (provider === 'custom' ? overrides.model : undefined) ?? stored.customModel ?? '').trim(),
   };
 }
 
@@ -653,54 +701,170 @@ async function getAIResponse(questionsArray, courseContext, instructionsContext)
   const cfg = await resolveAIConfig();
   const prompt = buildQuizPrompt(questionsArray, courseContext, instructionsContext);
 
-  if (cfg.provider === 'groq') {
-    if (!cfg.apiKey) {
-      throw new Error('Groq API key is missing. Add it in Settings or switch provider.');
+  if (cfg.provider === 'manual') {
+    return { needManualPaste: true, prompt, reason: 'No-Key Prompt Bridge selected.' };
+  }
+
+  if (cfg.provider === 'ollama') {
+    try {
+      const { text } = await callLocalOllama({ prompt, preferredModel: cfg.ollamaModel });
+      return { answers: parseJsonArrayFromModel(text) };
+    } catch (err) {
+      return { needManualPaste: true, prompt, reason: err.message };
     }
-    const { text } = await callOpenAICompatible({
-      endpoint: cfg.endpoint,
-      apiKey: cfg.apiKey,
-      model: cfg.model,
-      prompt,
-    });
-    return parseJsonArrayFromModel(text);
+  }
+
+  if (cfg.provider === 'groq') {
+    try {
+      if (!cfg.groqApiKey) throw new Error('Groq API key is missing.');
+      const { text } = await callOpenAICompatible({
+        endpoint: GROQ_ENDPOINT,
+        apiKey: cfg.groqApiKey,
+        model: cfg.groqModel,
+        prompt,
+      });
+      return { answers: parseJsonArrayFromModel(text) };
+    } catch (err) {
+      return { needManualPaste: true, prompt, reason: err.message };
+    }
   }
 
   if (cfg.provider === 'custom') {
-    if (!cfg.endpoint || !cfg.model) {
-      throw new Error('Custom AI endpoint and model are required in Settings.');
+    try {
+      if (!cfg.customEndpoint || !cfg.customModel) {
+        throw new Error('Custom AI endpoint and model are required.');
+      }
+      const { text } = await callOpenAICompatible({
+        endpoint: cfg.customEndpoint,
+        apiKey: cfg.customApiKey,
+        model: cfg.customModel,
+        prompt,
+      });
+      return { answers: parseJsonArrayFromModel(text) };
+    } catch (err) {
+      return { needManualPaste: true, prompt, reason: err.message };
     }
-    const { text } = await callOpenAICompatible({
-      endpoint: cfg.endpoint,
-      apiKey: cfg.apiKey,
-      model: cfg.model,
-      prompt,
-    });
-    return parseJsonArrayFromModel(text);
   }
 
-  if (!cfg.apiKeys || cfg.apiKeys.length === 0) {
-    throw new Error('Gemini API key is missing. Add it in the Settings tab first.');
+  if (cfg.provider === 'gemini') {
+    try {
+      if (!cfg.apiKeys || cfg.apiKeys.length === 0) {
+        throw new Error('Gemini API key is missing.');
+      }
+      const { text } = await callGeminiWithFallback({
+        prompt,
+        apiKeys: cfg.apiKeys,
+        primaryModel: cfg.geminiModel,
+        autoFallback: cfg.autoFallback,
+      });
+      return { answers: parseJsonArrayFromModel(text) };
+    } catch (err) {
+      return { needManualPaste: true, prompt, reason: err.message };
+    }
   }
 
-  const { text } = await callGeminiWithFallback({
+  // Provider === 'auto' (No API Key required): optional saved key -> Chrome Built-in AI -> Local Ollama -> Manual Prompt Bridge
+  const errors = [];
+  if (cfg.apiKeys?.length > 0) {
+    try {
+      const { text } = await callGeminiWithFallback({
+        prompt,
+        apiKeys: cfg.apiKeys,
+        primaryModel: cfg.geminiModel,
+        autoFallback: cfg.autoFallback,
+      });
+      return { answers: parseJsonArrayFromModel(text) };
+    } catch (err) {
+      errors.push(err.message);
+    }
+  }
+
+  if (cfg.groqApiKey) {
+    try {
+      const { text } = await callOpenAICompatible({
+        endpoint: GROQ_ENDPOINT,
+        apiKey: cfg.groqApiKey,
+        model: cfg.groqModel,
+        prompt,
+      });
+      return { answers: parseJsonArrayFromModel(text) };
+    } catch (err) {
+      errors.push(err.message);
+    }
+  }
+
+  try {
+    const { text } = await callChromeBuiltinAI(prompt);
+    return { answers: parseJsonArrayFromModel(text) };
+  } catch (err) {
+    errors.push(err.message);
+  }
+
+  try {
+    const { text } = await callLocalOllama({ prompt, preferredModel: cfg.ollamaModel });
+    return { answers: parseJsonArrayFromModel(text) };
+  } catch (err) {
+    errors.push(err.message);
+  }
+
+  return {
+    needManualPaste: true,
     prompt,
-    apiKeys: cfg.apiKeys,
-    primaryModel: cfg.model,
-    autoFallback: cfg.autoFallback,
-  });
-  return parseJsonArrayFromModel(text);
+    reason: errors[errors.length - 1] || 'No automatic local/cloud AI active — use No-Key Prompt Bridge.',
+  };
 }
 
 async function testApiConnection(overrides = {}) {
   const cfg = await resolveAIConfig(overrides);
 
+  if (cfg.provider === 'manual') {
+    return { ok: true, model: 'No-Key Prompt Bridge (Always Ready)' };
+  }
+
+  if (cfg.provider === 'ollama') {
+    const { modelUsed } = await callLocalOllama({
+      prompt: 'Reply with OK',
+      preferredModel: cfg.ollamaModel,
+      maxTokens: 8,
+    });
+    return { ok: true, model: modelUsed };
+  }
+
+  if (cfg.provider === 'auto') {
+    try {
+      const { modelUsed } = await callChromeBuiltinAI('Reply with OK');
+      return { ok: true, model: modelUsed };
+    } catch (_) {}
+    try {
+      const { modelUsed } = await callLocalOllama({
+        prompt: 'Reply with OK',
+        preferredModel: cfg.ollamaModel,
+        maxTokens: 8,
+      });
+      return { ok: true, model: modelUsed };
+    } catch (_) {}
+    if (cfg.apiKeys?.length > 0) {
+      const { modelUsed } = await callGeminiWithFallback({
+        prompt: 'Reply with OK',
+        apiKeys: cfg.apiKeys,
+        primaryModel: cfg.geminiModel,
+        autoFallback: cfg.autoFallback,
+        maxOutputTokens: 8,
+      });
+      return { ok: true, model: `Gemini (${modelUsed})` };
+    }
+    return {
+      ok: true,
+      model: 'No-Key Mode Ready (Prompt Bridge active; start Ollama for offline auto-solve)',
+    };
+  }
+
   if (cfg.provider === 'groq') {
-    if (!cfg.apiKey) throw new Error('Please enter a Groq API key first.');
+    if (!cfg.groqApiKey) throw new Error('Please enter a Groq API key first.');
     const { modelUsed } = await callOpenAICompatible({
-      endpoint: cfg.endpoint,
-      apiKey: cfg.apiKey,
-      model: cfg.model,
+      endpoint: GROQ_ENDPOINT,
+      apiKey: cfg.groqApiKey,
+      model: cfg.groqModel,
       prompt: 'Reply with OK',
       maxTokens: 8,
     });
@@ -708,13 +872,13 @@ async function testApiConnection(overrides = {}) {
   }
 
   if (cfg.provider === 'custom') {
-    if (!cfg.endpoint || !cfg.model) {
+    if (!cfg.customEndpoint || !cfg.customModel) {
       throw new Error('Enter both custom endpoint URL and model name first.');
     }
     const { modelUsed } = await callOpenAICompatible({
-      endpoint: cfg.endpoint,
-      apiKey: cfg.apiKey,
-      model: cfg.model,
+      endpoint: cfg.customEndpoint,
+      apiKey: cfg.customApiKey,
+      model: cfg.customModel,
       prompt: 'Reply with OK',
       maxTokens: 8,
     });
@@ -728,7 +892,7 @@ async function testApiConnection(overrides = {}) {
   const { modelUsed } = await callGeminiWithFallback({
     prompt: 'Reply with OK',
     apiKeys: cfg.apiKeys,
-    primaryModel: cfg.model,
+    primaryModel: cfg.geminiModel,
     autoFallback: cfg.autoFallback,
     maxOutputTokens: 8,
   });
@@ -742,7 +906,13 @@ chrome.runtime.onMessage.addListener((request, _sender, sendResponse) => {
       request.courseContext,
       request.instructionsContext
     )
-      .then((result) => sendResponse({ result }))
+      .then((res) => {
+        if (res?.needManualPaste) {
+          sendResponse({ needManualPaste: true, prompt: res.prompt, reason: res.reason });
+        } else {
+          sendResponse({ result: res.answers || res });
+        }
+      })
       .catch((error) => sendResponse({ error: error.message || 'Failed to fetch AI response.' }));
     return true;
   }
@@ -765,30 +935,14 @@ chrome.runtime.onMessage.addListener((request, _sender, sendResponse) => {
       sendResponse({ success: false, error: 'Full Course Mode is already running.' });
       return false;
     }
-    resolveAIConfig()
-      .then((cfg) => {
-        const hasCreds =
-          (cfg.provider === 'gemini' && cfg.apiKeys?.length > 0) ||
-          (cfg.provider === 'groq' && Boolean(cfg.apiKey)) ||
-          (cfg.provider === 'custom' && Boolean(cfg.endpoint && cfg.model));
-
-        if (!hasCreds) {
-          sendResponse({
-            success: false,
-            error: 'AI provider credentials are missing. Configure Gemini, Groq, or Custom AI in Settings first.',
-          });
-          return;
-        }
-        runFullCourseMode({
-          tabId: request.tabId,
-          courseInput: request.courseInput,
-          autoSubmit: request.autoSubmit !== false,
-          quizzesOnly: Boolean(request.quizzesOnly),
-        });
-        sendResponse({ success: true });
-      })
-      .catch((err) => sendResponse({ success: false, error: err.message }));
-    return true;
+    runFullCourseMode({
+      tabId: request.tabId,
+      courseInput: request.courseInput,
+      autoSubmit: request.autoSubmit !== false,
+      quizzesOnly: Boolean(request.quizzesOnly),
+    });
+    sendResponse({ success: true });
+    return false;
   }
 
   if (request.action === 'stopFullCourseMode') {

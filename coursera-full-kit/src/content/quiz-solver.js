@@ -534,6 +534,194 @@
     return { state: 'none' };
   }
 
+  function parseAnswersJson(rawText) {
+    const cleaned = String(rawText || '')
+      .replace(/```json/gi, '')
+      .replace(/```/g, '')
+      .trim();
+
+    try {
+      const parsed = JSON.parse(cleaned);
+      if (Array.isArray(parsed)) return parsed;
+    } catch (_) {
+      const start = cleaned.indexOf('[');
+      const end = cleaned.lastIndexOf(']');
+      if (start !== -1 && end > start) {
+        const parsed = JSON.parse(cleaned.slice(start, end + 1));
+        if (Array.isArray(parsed)) return parsed;
+      }
+    }
+    throw new Error('Could not find a valid JSON array in the pasted response.');
+  }
+
+  function showNoKeyOverlay({ prompt, reason, questionCount }) {
+    const existing = document.getElementById('cfk-nokey-overlay');
+    if (existing) existing.remove();
+
+    return new Promise((resolve) => {
+      const panel = document.createElement('div');
+      panel.id = 'cfk-nokey-overlay';
+      Object.assign(panel.style, {
+        position: 'fixed',
+        top: '16px',
+        right: '16px',
+        width: '360px',
+        maxWidth: '92vw',
+        zIndex: '2147483647',
+        background: '#0f172a',
+        color: '#f8fafc',
+        border: '1px solid rgba(99,102,241,0.45)',
+        borderRadius: '14px',
+        padding: '14px',
+        boxShadow: '0 16px 40px rgba(0,0,0,0.55)',
+        fontFamily: '-apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif',
+        fontSize: '12px',
+        display: 'flex',
+        flexDirection: 'column',
+        gap: '9px',
+      });
+
+      const header = document.createElement('div');
+      header.style.display = 'flex';
+      header.style.justifyContent = 'space-between';
+      header.style.alignItems = 'center';
+
+      const title = document.createElement('strong');
+      title.textContent = `No-Key Quiz Helper (${questionCount} Qs)`;
+      title.style.fontSize = '13px';
+      title.style.color = '#38bdf8';
+
+      const closeBtn = document.createElement('button');
+      closeBtn.textContent = '✕';
+      Object.assign(closeBtn.style, {
+        background: 'transparent',
+        border: 'none',
+        color: '#94a3b8',
+        cursor: 'pointer',
+        fontSize: '14px',
+      });
+      closeBtn.addEventListener('click', () => {
+        panel.remove();
+        resolve({ skipped: true, reason: 'Closed by user.' });
+      });
+
+      header.appendChild(title);
+      header.appendChild(closeBtn);
+      panel.appendChild(header);
+
+      const info = document.createElement('div');
+      info.style.color = '#cbd5e1';
+      info.style.fontSize = '11px';
+      info.style.lineHeight = '1.4';
+      info.textContent =
+        '1) Copy prompt  2) Paste in ChatGPT or Gemini Web (no API key needed)  3) Paste JSON reply below & click Apply.';
+      panel.appendChild(info);
+
+      if (reason) {
+        const note = document.createElement('div');
+        note.style.color = '#fbbf24';
+        note.style.fontSize = '10.5px';
+        note.textContent = reason;
+        panel.appendChild(note);
+      }
+
+      const topRow = document.createElement('div');
+      topRow.style.display = 'flex';
+      topRow.style.gap = '6px';
+
+      const makeBtn = (label, bg, onClick) => {
+        const b = document.createElement('button');
+        b.textContent = label;
+        Object.assign(b.style, {
+          flex: '1',
+          padding: '7px 8px',
+          borderRadius: '8px',
+          border: 'none',
+          background: bg,
+          color: '#fff',
+          fontWeight: '600',
+          fontSize: '11px',
+          cursor: 'pointer',
+        });
+        b.addEventListener('click', onClick);
+        return b;
+      };
+
+      const copyBtn = makeBtn('Copy Prompt', '#4f46e5', async () => {
+        await navigator.clipboard.writeText(prompt);
+        copyBtn.textContent = 'Copied!';
+        setTimeout(() => {
+          copyBtn.textContent = 'Copy Prompt';
+        }, 1600);
+      });
+      const geminiBtn = makeBtn('Gemini Web', '#1e293b', () => {
+        window.open('https://gemini.google.com/app', '_blank', 'noopener');
+      });
+      const chatgptBtn = makeBtn('ChatGPT', '#1e293b', () => {
+        window.open('https://chatgpt.com/', '_blank', 'noopener');
+      });
+
+      topRow.appendChild(copyBtn);
+      topRow.appendChild(geminiBtn);
+      topRow.appendChild(chatgptBtn);
+      panel.appendChild(topRow);
+
+      const textarea = document.createElement('textarea');
+      textarea.placeholder = 'Paste the JSON array reply here...';
+      Object.assign(textarea.style, {
+        width: '100%',
+        height: '92px',
+        borderRadius: '8px',
+        border: '1px solid rgba(255,255,255,0.12)',
+        background: '#020617',
+        color: '#f8fafc',
+        padding: '8px',
+        fontSize: '11px',
+        fontFamily: 'ui-monospace, monospace',
+        resize: 'vertical',
+      });
+      panel.appendChild(textarea);
+
+      const errLine = document.createElement('div');
+      errLine.style.color = '#fca5a5';
+      errLine.style.fontSize = '11px';
+      errLine.style.display = 'none';
+      panel.appendChild(errLine);
+
+      const actionRow = document.createElement('div');
+      actionRow.style.display = 'flex';
+      actionRow.style.gap = '6px';
+
+      const applyBtn = makeBtn('Apply & Submit', '#059669', () => {
+        try {
+          const answers = parseAnswersJson(textarea.value);
+          panel.remove();
+          resolve({ answers });
+        } catch (err) {
+          errLine.textContent = err.message;
+          errLine.style.display = 'block';
+        }
+      });
+
+      const skipBtn = makeBtn('Skip Quiz', '#475569', () => {
+        panel.remove();
+        resolve({ skipped: true, reason: 'Skipped in No-Key Quiz Helper.' });
+      });
+
+      actionRow.appendChild(applyBtn);
+      actionRow.appendChild(skipBtn);
+      panel.appendChild(actionRow);
+
+      document.body.appendChild(panel);
+      navigator.clipboard.writeText(prompt).then(
+        () => {
+          copyBtn.textContent = 'Prompt Copied!';
+        },
+        () => {}
+      );
+    });
+  }
+
   function requestAI(questions, courseContext, instructionsContext) {
     return new Promise((resolve, reject) => {
       chrome.runtime.sendMessage(
@@ -541,6 +729,14 @@
         (aiResponse) => {
           if (chrome.runtime.lastError) {
             reject(new Error(chrome.runtime.lastError.message || 'Background worker error.'));
+            return;
+          }
+          if (aiResponse?.needManualPaste) {
+            resolve({
+              needManualPaste: true,
+              prompt: aiResponse.prompt,
+              reason: aiResponse.reason,
+            });
             return;
           }
           if (aiResponse?.error) {
@@ -551,7 +747,7 @@
             reject(new Error('Unexpected empty response from AI.'));
             return;
           }
-          resolve(aiResponse.result);
+          resolve({ answers: aiResponse.result });
         }
       );
     });
@@ -636,7 +832,22 @@
 
     try {
       const apiQuestions = questions.map(({ entryIndex, ...rest }) => rest);
-      const answers = await requestAI(apiQuestions, courseContext, fullInstructions);
+      const aiRes = await requestAI(apiQuestions, courseContext, fullInstructions);
+
+      let answers = aiRes.answers;
+      if (aiRes.needManualPaste) {
+        root.banner?.show('No-Key Helper opened on page — paste AI JSON to apply.', 'warning', 5000);
+        const manualRes = await showNoKeyOverlay({
+          prompt: aiRes.prompt,
+          reason: aiRes.reason,
+          questionCount: questions.length,
+        });
+        if (manualRes.skipped) {
+          return { success: false, skipped: true, error: manualRes.reason };
+        }
+        answers = manualRes.answers;
+      }
+
       const applied = await applyAnswersToDOM(answers, questions);
       await sleep(500);
 
@@ -719,6 +930,9 @@
       instructionsContext: instructionsBeforeTab,
     });
     if (!res.success) {
+      if (res.skipped) {
+        return { status: 'skipped', reason: res.error || 'Skipped.' };
+      }
       return { status: 'error', reason: res.error || 'Failed to solve assessment.' };
     }
 
@@ -729,9 +943,34 @@
     };
   }
 
+  async function applyRawJsonAnswers(rawJsonText, { autoSubmit = false } = {}) {
+    await ensureSubmissionTabOpen();
+    const questions = scrapeAssessment();
+    if (!questions || questions.length === 0) {
+      return { success: false, error: 'No questions or input fields detected on this page.' };
+    }
+    const answers = parseAnswersJson(rawJsonText);
+    const applied = await applyAnswersToDOM(answers, questions);
+    await sleep(400);
+
+    if (autoSubmit) {
+      const submitRes = await submitQuizAttempt();
+      root.banner?.show(
+        submitRes.submitted ? 'Applied & submitted answers!' : `Applied (${submitRes.reason})`,
+        submitRes.submitted ? 'success' : 'warning',
+        4500
+      );
+      return { success: true, submitted: submitRes.submitted, applied };
+    }
+
+    root.banner?.show(`Applied ${applied} answer(s) from pasted JSON!`, 'success', 4000);
+    return { success: true, submitted: false, applied };
+  }
+
   root.quiz = {
     scrapeAssessment,
     applyAnswersToDOM,
+    applyRawJsonAnswers,
     solveCurrentQuiz,
     processQuizForFullCourse,
   };
