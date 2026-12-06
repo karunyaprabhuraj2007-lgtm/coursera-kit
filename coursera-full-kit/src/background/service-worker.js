@@ -8,7 +8,7 @@ const DEFAULT_GROQ_MODEL = 'llama-3.3-70b-versatile';
 const GEMINI_API_BASE = 'https://generativelanguage.googleapis.com/v1beta/models';
 const GROQ_ENDPOINT = 'https://api.groq.com/openai/v1/chat/completions';
 const POLLINATIONS_ENDPOINT = 'https://text.pollinations.ai/openai';
-const POLLINATIONS_MODELS = ['openai', 'mistral', 'deepseek'];
+const POLLINATIONS_MODELS = ['openai-fast', 'openai'];
 const GEMINI_FALLBACK_MODELS = [
   'gemini-2.5-flash',
   'gemini-2.5-flash-lite',
@@ -397,6 +397,11 @@ async function runFullCourseMode({ tabId, courseInput, autoSubmit = true, quizze
 
       await updateFullCourseState({
         results: [...fullCourseState.results, outcome],
+      });
+
+      // Keep the orchestrated Coursera tab active in case a lab launch opened another tab
+      chrome.tabs.update(activeTabId, { active: true }, () => {
+        void chrome.runtime.lastError;
       });
 
       await sleep(1400);

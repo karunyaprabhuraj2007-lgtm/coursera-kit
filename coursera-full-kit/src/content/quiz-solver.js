@@ -59,10 +59,11 @@
     const rc = Array.from(block.querySelectorAll('.rc-Option'));
     if (rc.length > 0) return rc;
 
-    const labels = Array.from(block.querySelectorAll('label, [role="radio"], [role="checkbox"]')).filter(
-      (el) => Boolean(el.querySelector('input[type="radio"], input[type="checkbox"]'))
+    return Array.from(block.querySelectorAll('label, [role="radio"], [role="checkbox"]')).filter(
+      (el) =>
+        Boolean(el.querySelector('input[type="radio"], input[type="checkbox"]')) ||
+        el.hasAttribute('aria-checked')
     );
-    return labels;
   }
 
   function inferFieldPrompt(field, block) {
@@ -272,11 +273,13 @@
           const textNode =
             opt.querySelector('[data-testid="cml-viewer"]') || opt.querySelector('label') || opt;
           const inputNode = opt.querySelector('input');
+          const role = opt.getAttribute('role');
 
-          if (textNode && inputNode) {
+          if (textNode && (inputNode || role === 'radio' || role === 'checkbox')) {
             options.push(textNode.innerText.trim());
             if (questionType === 'unknown') {
-              questionType = inputNode.type === 'radio' ? 'single_answer' : 'multiple_answer';
+              const isRadio = inputNode ? inputNode.type === 'radio' : role === 'radio';
+              questionType = isRadio ? 'single_answer' : 'multiple_answer';
             }
           }
         });
@@ -421,18 +424,25 @@
           const textNode =
             opt.querySelector('[data-testid="cml-viewer"]') || opt.querySelector('label') || opt;
           const inputNode = opt.querySelector('input');
-          if (!textNode || !inputNode) return;
+          const role = opt.getAttribute('role');
+          if (!textNode || (!inputNode && role !== 'radio' && role !== 'checkbox')) return;
 
           const optionText = textNode.innerText.trim();
           const shouldSelect = matchedAnyExact
             ? exactTargets.has(optionText)
             : normalizedTargets.has(normalizeText(optionText));
 
-          if (shouldSelect && !inputNode.checked) {
-            inputNode.click();
+          const isChecked = inputNode
+            ? inputNode.checked
+            : opt.getAttribute('aria-checked') === 'true';
+          const isCheckbox = inputNode ? inputNode.type === 'checkbox' : role === 'checkbox';
+          const clickTarget = inputNode || opt;
+
+          if (shouldSelect && !isChecked) {
+            clickElement(clickTarget);
             appliedCount += 1;
-          } else if (!shouldSelect && inputNode.checked && inputNode.type === 'checkbox') {
-            inputNode.click();
+          } else if (!shouldSelect && isChecked && isCheckbox) {
+            clickElement(clickTarget);
           }
         });
       } else {
@@ -1140,12 +1150,41 @@
     }
 
     if (ready.state === 'manual_lab' || ready.state === 'none') {
-      // Check if an ungraded lab / widget / discussion can be marked complete via Coursera API
       const ctx = root.api?.getCourseContext();
       if (ctx?.itemType && /lab|widget|plugin|discussion|supplement/i.test(ctx.itemType)) {
         const apiRes = await root.api.markCurrentItemCompleted();
         if (apiRes?.success) {
           return { status: 'submitted', questionsCount: 0, warning: 'Lab/widget marked complete via API.' };
+        }
+
+        // On ungradedLab pages, click "Launch lab" once and re-check completion
+        if (/ungradedlab|lab/i.test(ctx.itemType)) {
+          const launchBtn = Array.from((getMainScope() || document).querySelectorAll('button, a, [role="button"]')).find(
+            (el) => {
+              if (!isVisible(el) || isIgnoredHelperInput(el)) return false;
+              return /^(launch|open)\s*(lab|app|tool|workspace|notebook)$/i.test(
+                normalizeText(el.innerText)
+              );
+            }
+          );
+          if (launchBtn) {
+            root.banner?.show('Full Course Mode: Launching ungraded lab...', 'info');
+            clickElement(launchBtn);
+            await sleep(2200);
+            const postMarkBtn = findMarkCompleteButton();
+            if (postMarkBtn) {
+              clickElement(postMarkBtn);
+              await sleep(1000);
+              return { status: 'submitted', questionsCount: 0, warning: 'Launched & marked lab complete.' };
+            }
+            if (isPageAlreadyCompleted()) {
+              return { status: 'submitted', questionsCount: 0, warning: 'Lab completed on launch.' };
+            }
+            const retryApi = await root.api.markCurrentItemCompleted();
+            if (retryApi?.success) {
+              return { status: 'submitted', questionsCount: 0, warning: 'Launched & marked complete via API.' };
+            }
+          }
         }
       }
       if (ready.state === 'manual_lab') {
