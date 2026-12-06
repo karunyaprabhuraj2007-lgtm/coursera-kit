@@ -5,9 +5,10 @@ Unified Manifest V3 Chrome Extension combining **Coursera Skip Tool** and **Cour
 ## Features
 
 - **1-Click Full Course Mode (`Full Course` tab)**
-  - **Phase 1:** Completes all video lectures and supplement readings across the course in rate-limited batches.
-  - **Phase 2:** Navigates through every quiz/assignment in the course syllabus, opens/resumes the attempt, solves questions with Gemini AI, accepts the Honor Code checkbox, and submits automatically (configurable via the **Auto-start & auto-submit** toggle).
-  - Runs in the background service worker so progress continues across page navigations even if the popup closes, with a live **Stop** control and per-quiz status list.
+  - **Course Link Launcher:** Paste any `https://www.coursera.org/learn/<slug>` link (or run directly on an open course tab).
+  - **Phase 1:** Completes all video lectures, supplement readings, and completable widgets/discussions in rate-limited batches.
+  - **Phase 2:** Navigates through every quiz, graded/practice assignment, and ungraded lab, opens/resumes attempts, solves questions with Gemini AI, clicks **Mark as complete** buttons where available, accepts the Honor Code checkbox, and submits automatically. External cloud sandboxes (Jupyter/Vocareum), file uploads, or peer reviews are flagged with direct **Open** links.
+  - **Phase 3:** Opens the course **Grades** page (`/home/assignments`) and provides quick **Open Grades** and **Get Certificate** (`/accomplishments`) links once eligible.
 - **Single-Item & Media-Only Completion (`Full Course` tab)**
   - Mark the current video lecture or reading complete, or run **Videos & Readings Only** without touching quizzes.
 - **AI Quiz & Assignment Solver (`Quiz AI` tab)**

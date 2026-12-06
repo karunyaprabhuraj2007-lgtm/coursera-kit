@@ -218,7 +218,10 @@
         try {
           const syllabus = await root.api.getCourseSyllabus(context.courseSlug);
           const mediaResult = await runBulkCompletion({ suppressDoneBanner: true });
-          const quizzes = syllabus.items.filter((item) => item.category === 'assessment');
+          const failedWidgets = new Set(mediaResult.summary?.failedWidgetIds || []);
+          const quizzes = syllabus.items.filter(
+            (item) => item.category === 'assessment' || failedWidgets.has(item.id)
+          );
           sendResponse({
             success: mediaResult.success,
             error: mediaResult.error,

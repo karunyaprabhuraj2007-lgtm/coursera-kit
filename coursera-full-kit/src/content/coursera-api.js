@@ -57,7 +57,7 @@
   function getCourseContext() {
     const url = window.location.href;
     const itemMatch = url.match(
-      /\/learn\/([^/?#]+)\/(lecture|supplement|quiz|exam|programming|assignment-submission|peer)\/([^/?#]+)/
+      /\/learn\/([^/?#]+)\/(lecture|supplement|quiz|exam|programming|assignment-submission|peer|ungradedLab|discussionPrompt)\/([^/?#]+)/
     );
     if (itemMatch) {
       return {
@@ -333,6 +333,25 @@
     }
   }
 
+  async function markWidgetCompleted(userId, courseId, courseSlug, itemId) {
+    const putVariants = [
+      `${BASE}/api/opencourse.v1/user/${userId}/course/${courseId}/item/${itemId}/progressState`,
+      `${BASE}/api/opencourse.v1/user/${userId}/course/${courseSlug}/item/${itemId}/progressState`,
+    ];
+    for (const url of putVariants) {
+      try {
+        const res = await courseraFetch(url, {
+          method: 'PUT',
+          body: JSON.stringify({ progressState: 'COMPLETED' }),
+        });
+        if (res.ok) return { success: true };
+      } catch (_) {
+        // Try fallback
+      }
+    }
+    return markSupplementCompleted(userId, courseId, itemId);
+  }
+
   async function fetchCourseMaterials(courseSlug) {
     const includes =
       'modules,lessons,passableItemGroups,passableItemGroupChoices,passableLessonElements,items,tracks,gradePolicy,gradingParameters,embeddedContentMapping';
@@ -358,6 +377,16 @@
       return { typeName: rawType, category: 'supplement', route: 'supplement' };
     }
 
+    const widgetTypes = ['ungradedwidget', 'discussionprompt', 'ungradedlti', 'notebook'];
+    if (widgetTypes.some((t) => lower.includes(t))) {
+      const route = lower.includes('discussion')
+        ? 'discussionPrompt'
+        : lower.includes('lti') || lower.includes('lab')
+        ? 'ungradedLab'
+        : 'supplement';
+      return { typeName: rawType, category: 'widget', route };
+    }
+
     const assessmentTypes = [
       'quiz',
       'exam',
@@ -368,12 +397,16 @@
       'phasedpeer',
       'peer',
       'programming',
+      'gradedlti',
+      'lti',
     ];
     if (assessmentTypes.some((t) => lower.includes(t))) {
       const route = lower.includes('exam')
         ? 'exam'
         : lower.includes('programming')
         ? 'programming'
+        : lower.includes('peer')
+        ? 'peer'
         : 'quiz';
       return { typeName: rawType, category: 'assessment', route };
     }
@@ -529,18 +562,22 @@
     }
 
     const mediaItems = syllabus.items.filter(
-      (item) => item.category === 'lecture' || item.category === 'supplement'
+      (item) =>
+        item.category === 'lecture' ||
+        item.category === 'supplement' ||
+        item.category === 'widget'
     );
 
     const total = mediaItems.length;
     if (total === 0) {
-      return { completed: 0, failed: 0, total: 0, stopped: false };
+      return { completed: 0, failed: 0, total: 0, stopped: false, failedWidgetIds: [] };
     }
 
     const BATCH_SIZE = 5;
     let completed = 0;
     let failed = 0;
     let stopped = false;
+    const failedWidgetIds = [];
 
     onProgress?.({
       current: 0,
@@ -558,14 +595,20 @@
       await Promise.all(
         batch.map(async (item) => {
           try {
-            const res =
-              item.category === 'lecture'
-                ? await markLectureCompleted(userId, courseId, courseSlug, item.id, true)
-                : await markSupplementCompleted(userId, courseId, item.id);
+            let res;
+            if (item.category === 'lecture') {
+              res = await markLectureCompleted(userId, courseId, courseSlug, item.id, true);
+            } else if (item.category === 'supplement') {
+              res = await markSupplementCompleted(userId, courseId, item.id);
+            } else {
+              res = await markWidgetCompleted(userId, courseId, courseSlug, item.id);
+              if (!res.success) failedWidgetIds.push(item.id);
+            }
 
             if (!res.success) failed += 1;
           } catch (e) {
             failed += 1;
+            if (item.category === 'widget') failedWidgetIds.push(item.id);
             console.warn('[CourseraFullKit] Bulk item error:', item.id, e.message);
           }
         })
@@ -584,7 +627,7 @@
       }
     }
 
-    return { completed, failed, total, stopped };
+    return { completed, failed, total, stopped, failedWidgetIds };
   }
 
   root.api = {

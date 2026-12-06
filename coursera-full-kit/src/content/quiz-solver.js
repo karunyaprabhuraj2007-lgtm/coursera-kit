@@ -233,6 +233,41 @@
     return checkedAny;
   }
 
+  function findMarkCompleteButton() {
+    const scope = document.querySelector('main, [role="main"]') || document.body;
+    if (!scope) return null;
+
+    const testIdBtn = scope.querySelector('[data-testid="mark-complete-button"]');
+    if (isVisible(testIdBtn)) return testIdBtn;
+
+    const buttons = Array.from(scope.querySelectorAll('button'));
+    return (
+      buttons.find((btn) => {
+        if (!isVisible(btn)) return false;
+        const txt = normalizeText(btn.innerText);
+        return /^mark\s*(as\s*)?complete(d)?$/i.test(txt);
+      }) || null
+    );
+  }
+
+  function detectExternalLabOrUpload() {
+    const scope = document.querySelector('main, [role="main"]') || document.body;
+    if (!scope) return null;
+
+    if (scope.querySelector('input[type="file"]')) {
+      return 'File upload assignment requires manual file submission.';
+    }
+
+    const labFrame = scope.querySelector(
+      'iframe[src*="vocareum"], iframe[src*="jupyter"], iframe[src*="coursera-labs"], iframe[title*="Lab" i], [data-testid*="lti-launch"]'
+    );
+    if (labFrame) {
+      return 'External cloud/coding lab runs in an external sandbox and requires manual completion.';
+    }
+
+    return null;
+  }
+
   function findSubmitButton(scope = document) {
     const testIdMatch = scope.querySelector(
       '[data-testid="submit-button"], [data-testid="assignment-submit-button"]'
@@ -259,6 +294,8 @@
   async function waitForQuestionsOrCover(timeoutMs = 12000) {
     const start = Date.now();
     let seenStartCount = 0;
+    let seenCompleteCount = 0;
+    let seenLabCount = 0;
 
     while (Date.now() - start < timeoutMs) {
       const blocks = findQuestionBlocks();
@@ -266,15 +303,34 @@
         return { state: 'questions', count: blocks.length };
       }
 
+      const markBtn = findMarkCompleteButton();
+      if (markBtn) {
+        seenCompleteCount += 1;
+        if (seenCompleteCount >= 2) {
+          return { state: 'mark_complete', btn: markBtn };
+        }
+      } else {
+        seenCompleteCount = 0;
+      }
+
       const startBtn = findStartButton();
       if (startBtn) {
         seenStartCount += 1;
-        // Confirm button persists across two polls so React has finished rendering
         if (seenStartCount >= 2) {
           return { state: 'cover', startBtn };
         }
       } else {
         seenStartCount = 0;
+      }
+
+      const manualReason = detectExternalLabOrUpload();
+      if (manualReason) {
+        seenLabCount += 1;
+        if (seenLabCount >= 4) {
+          return { state: 'manual_lab', reason: manualReason };
+        }
+      } else {
+        seenLabCount = 0;
       }
 
       await sleep(450);
@@ -386,12 +442,33 @@
     root.banner?.show('Full Course Mode: Waiting for assessment to load...', 'info');
     let ready = await waitForQuestionsOrCover(12000);
 
+    if (ready.state === 'mark_complete' && ready.btn) {
+      root.banner?.show('Full Course Mode: Marking practical item complete...', 'info');
+      ready.btn.click();
+      await sleep(1200);
+      return { status: 'submitted', questionsCount: 0, warning: 'Marked complete via button.' };
+    }
+
+    if (ready.state === 'manual_lab') {
+      return { status: 'skipped', reason: ready.reason };
+    }
+
     if (ready.state === 'cover' && ready.startBtn) {
       root.banner?.show('Full Course Mode: Opening assessment attempt...', 'info');
       checkHonorCodeBoxes();
       ready.startBtn.click();
       await sleep(1200);
       ready = await waitForQuestionsOrCover(10000);
+    }
+
+    if (ready.state === 'mark_complete' && ready.btn) {
+      ready.btn.click();
+      await sleep(1200);
+      return { status: 'submitted', questionsCount: 0 };
+    }
+
+    if (ready.state === 'manual_lab') {
+      return { status: 'skipped', reason: ready.reason };
     }
 
     if (ready.state !== 'questions') {

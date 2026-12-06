@@ -104,7 +104,31 @@ async function navigateAndWaitForContent(tabId, url) {
   return false;
 }
 
-async function runFullCourseMode({ tabId, autoSubmit = true }) {
+function extractCourseSlug(input) {
+  const trimmed = String(input || '').trim();
+  if (!trimmed) return null;
+
+  const learnMatch = trimmed.match(/coursera\.org\/learn\/([^/?#]+)/i);
+  if (learnMatch?.[1]) return learnMatch[1];
+
+  // Allow bare slug (e.g. "machine-learning")
+  if (/^[a-z0-9-]+$/i.test(trimmed)) return trimmed;
+  return null;
+}
+
+function createTab(url) {
+  return new Promise((resolve, reject) => {
+    chrome.tabs.create({ url, active: true }, (tab) => {
+      if (chrome.runtime.lastError || !tab?.id) {
+        reject(new Error(chrome.runtime.lastError?.message || 'Failed to open course tab.'));
+        return;
+      }
+      resolve(tab.id);
+    });
+  });
+}
+
+async function runFullCourseMode({ tabId, courseInput, autoSubmit = true }) {
   if (fullCourseState.running) {
     throw new Error('Full Course Mode is already running.');
   }
@@ -116,16 +140,26 @@ async function runFullCourseMode({ tabId, autoSubmit = true }) {
     );
   }
 
+  const targetSlug = extractCourseSlug(courseInput);
+  if (courseInput && courseInput.trim() && !targetSlug) {
+    throw new Error('Invalid Coursera course URL or slug. Use https://www.coursera.org/learn/<course-slug>.');
+  }
+
+  let activeTabId = tabId;
   const runId = Date.now();
   await updateFullCourseState({
     runId,
     running: true,
     stopRequested: false,
-    tabId,
-    courseSlug: null,
+    tabId: activeTabId || null,
+    courseSlug: targetSlug,
+    gradesUrl: targetSlug ? `https://www.coursera.org/learn/${targetSlug}/home/assignments` : null,
+    certificateUrl: 'https://www.coursera.org/accomplishments',
     autoSubmit: Boolean(autoSubmit),
     phase: 'media',
-    message: 'Phase 1/2: Completing all videos & readings...',
+    message: targetSlug
+      ? `Opening course "${targetSlug}"...`
+      : 'Phase 1/2: Completing all videos & readings...',
     mediaCurrent: 0,
     mediaTotal: 0,
     quizzes: [],
@@ -134,8 +168,27 @@ async function runFullCourseMode({ tabId, autoSubmit = true }) {
   });
 
   try {
-    // Phase 1: Complete all lectures & readings and gather assessment list
-    const mediaRes = await sendTabMessage(tabId, { action: 'runMediaAndGetQuizzes' });
+    if (targetSlug) {
+      const welcomeUrl = `https://www.coursera.org/learn/${targetSlug}/home/welcome`;
+      if (!activeTabId) {
+        activeTabId = await createTab(welcomeUrl);
+        await updateFullCourseState({ tabId: activeTabId });
+      }
+      const ready = await navigateAndWaitForContent(activeTabId, welcomeUrl);
+      if (!ready) {
+        throw new Error('Course page did not load Coursera content script in time. Ensure you are signed in.');
+      }
+      await updateFullCourseState({
+        message: 'Phase 1/2: Completing all videos & readings...',
+      });
+    }
+
+    if (!activeTabId) {
+      throw new Error('Open a Coursera course page or paste a Coursera course link first.');
+    }
+
+    // Phase 1: Complete all lectures, readings & completable widgets and gather assessments
+    const mediaRes = await sendTabMessage(activeTabId, { action: 'runMediaAndGetQuizzes' });
 
     if (fullCourseState.runId !== runId) return;
 
@@ -156,8 +209,15 @@ async function runFullCourseMode({ tabId, autoSubmit = true }) {
     const mediaTotal = mediaRes.summary?.total || 0;
     const mediaCompleted = mediaRes.summary?.completed || 0;
 
+    const resolvedSlug = mediaRes.courseSlug || targetSlug;
+    const gradesUrl = resolvedSlug
+      ? `https://www.coursera.org/learn/${resolvedSlug}/home/assignments`
+      : null;
+
     await updateFullCourseState({
-      courseSlug: mediaRes.courseSlug,
+      courseSlug: resolvedSlug,
+      gradesUrl,
+      certificateUrl: 'https://www.coursera.org/accomplishments',
       mediaCurrent: mediaCompleted,
       mediaTotal,
       quizzes,
@@ -166,12 +226,15 @@ async function runFullCourseMode({ tabId, autoSubmit = true }) {
 
     if (quizzes.length === 0) {
       const doneMsg = `Full Course Complete! Completed ${mediaCompleted}/${mediaTotal} videos & readings (no quizzes found).`;
+      if (gradesUrl) {
+        await navigateAndWaitForContent(activeTabId, gradesUrl).catch(() => {});
+      }
       await updateFullCourseState({
         running: false,
         phase: 'done',
         message: doneMsg,
       });
-      await sendTabMessage(tabId, {
+      await sendTabMessage(activeTabId, {
         action: 'showBanner',
         text: doneMsg,
         type: 'success',
@@ -180,10 +243,10 @@ async function runFullCourseMode({ tabId, autoSubmit = true }) {
       return;
     }
 
-    // Phase 2: Iterate over every quiz/assessment in the course
+    // Phase 2: Iterate over every quiz/assessment/lab in the course
     await updateFullCourseState({
       phase: 'quizzes',
-      message: `Phase 2/2: Starting ${quizzes.length} quiz/assignment item(s)...`,
+      message: `Phase 2/2: Starting ${quizzes.length} quiz/lab item(s)...`,
     });
 
     for (let i = 0; i < quizzes.length; i += 1) {
@@ -193,7 +256,7 @@ async function runFullCourseMode({ tabId, autoSubmit = true }) {
           phase: 'stopped',
           message: `Stopped after ${i} / ${quizzes.length} quizzes.`,
         });
-        await sendTabMessage(tabId, {
+        await sendTabMessage(activeTabId, {
           action: 'showBanner',
           text: fullCourseState.message,
           type: 'warning',
@@ -205,15 +268,15 @@ async function runFullCourseMode({ tabId, autoSubmit = true }) {
       const quiz = quizzes[i];
       await updateFullCourseState({
         quizIndex: i,
-        message: `Phase 2/2: Quiz ${i + 1}/${quizzes.length} — ${quiz.name}`,
+        message: `Phase 2/2: Item ${i + 1}/${quizzes.length} — ${quiz.name}`,
       });
 
-      const ready = await navigateAndWaitForContent(tabId, quiz.url);
+      const ready = await navigateAndWaitForContent(activeTabId, quiz.url);
       if (fullCourseState.runId !== runId || fullCourseState.stopRequested) {
         await updateFullCourseState({
           running: false,
           phase: 'stopped',
-          message: `Stopped at Quiz ${i + 1} / ${quizzes.length}.`,
+          message: `Stopped at item ${i + 1} / ${quizzes.length}.`,
         });
         return;
       }
@@ -223,24 +286,26 @@ async function runFullCourseMode({ tabId, autoSubmit = true }) {
         outcome = {
           id: quiz.id,
           name: quiz.name,
+          url: quiz.url,
           status: 'error',
           reason: 'Page content script did not respond in time.',
         };
       } else {
-        await sendTabMessage(tabId, {
+        await sendTabMessage(activeTabId, {
           action: 'showBanner',
           text: `Full Course Mode (${i + 1}/${quizzes.length}): ${quiz.name}`,
           type: 'info',
         }).catch(() => {});
 
         try {
-          const res = await sendTabMessage(tabId, {
+          const res = await sendTabMessage(activeTabId, {
             action: 'processQuizPageForAutoMode',
             autoSubmit: Boolean(autoSubmit),
           });
           outcome = {
             id: quiz.id,
             name: quiz.name,
+            url: quiz.url,
             status: res?.status || 'error',
             reason: res?.reason || res?.warning || '',
             questionsCount: res?.questionsCount || 0,
@@ -249,6 +314,7 @@ async function runFullCourseMode({ tabId, autoSubmit = true }) {
           outcome = {
             id: quiz.id,
             name: quiz.name,
+            url: quiz.url,
             status: 'error',
             reason: err.message,
           };
@@ -266,9 +332,14 @@ async function runFullCourseMode({ tabId, autoSubmit = true }) {
       (r) => r.status === 'submitted' || r.status === 'filled'
     ).length;
     const skippedCount = fullCourseState.results.filter((r) => r.status === 'skipped').length;
-    const finalMsg = `Full Course Complete! Media: ${mediaCompleted}/${mediaTotal} · Quizzes solved: ${solvedCount}/${quizzes.length}${
-      skippedCount ? ` (${skippedCount} skipped)` : ''
+    const finalMsg = `Full Course Complete! Media: ${mediaCompleted}/${mediaTotal} · Assessments/Labs: ${solvedCount}/${quizzes.length}${
+      skippedCount ? ` (${skippedCount} manual/skipped)` : ''
     }`;
+
+    if (gradesUrl) {
+      await updateFullCourseState({ message: 'Opening Grades & Certificate status...' });
+      await navigateAndWaitForContent(activeTabId, gradesUrl).catch(() => {});
+    }
 
     await updateFullCourseState({
       running: false,
@@ -277,11 +348,11 @@ async function runFullCourseMode({ tabId, autoSubmit = true }) {
       message: finalMsg,
     });
 
-    await sendTabMessage(tabId, {
+    await sendTabMessage(activeTabId, {
       action: 'showBanner',
       text: finalMsg,
       type: 'success',
-      autoHideMs: 8000,
+      autoHideMs: 8500,
     }).catch(() => {});
   } catch (err) {
     await updateFullCourseState({
@@ -289,12 +360,14 @@ async function runFullCourseMode({ tabId, autoSubmit = true }) {
       phase: 'error',
       message: err.message || 'Full Course Mode encountered an error.',
     });
-    await sendTabMessage(tabId, {
-      action: 'showBanner',
-      text: fullCourseState.message,
-      type: 'error',
-      autoHideMs: 6000,
-    }).catch(() => {});
+    if (activeTabId) {
+      await sendTabMessage(activeTabId, {
+        action: 'showBanner',
+        text: fullCourseState.message,
+        type: 'error',
+        autoHideMs: 6000,
+      }).catch(() => {});
+    }
   }
 }
 
@@ -459,6 +532,7 @@ chrome.runtime.onMessage.addListener((request, _sender, sendResponse) => {
       }
       runFullCourseMode({
         tabId: request.tabId,
+        courseInput: request.courseInput,
         autoSubmit: request.autoSubmit !== false,
       });
       sendResponse({ success: true });

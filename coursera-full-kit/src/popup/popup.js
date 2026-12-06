@@ -61,8 +61,8 @@ function switchTab(tabName) {
   const contextCard = document.getElementById('context-card');
   const notCourseraCard = document.getElementById('not-coursera-card');
 
-  if (tabName === 'settings') {
-    contextCard.classList.add('hidden');
+  if (tabName === 'settings' || tabName === 'complete') {
+    contextCard.classList.toggle('hidden', !activeContext || tabName === 'settings');
     notCourseraCard.classList.add('hidden');
   } else if (activeContext) {
     contextCard.classList.remove('hidden');
@@ -152,16 +152,53 @@ function updateFullCourseUI(state) {
       name.textContent = r.name || r.id;
       name.title = r.reason || r.name || '';
 
+      const right = document.createElement('div');
+      right.style.display = 'flex';
+      right.style.alignItems = 'center';
+      right.style.gap = '6px';
+
       const badge = document.createElement('span');
       badge.className = `fc-badge ${r.status || 'error'}`;
       badge.textContent = r.status || 'error';
+      right.appendChild(badge);
+
+      if ((r.status === 'skipped' || r.status === 'error') && r.url) {
+        const openBtn = document.createElement('button');
+        openBtn.className = 'btn btn-outline btn-sm';
+        openBtn.style.height = '20px';
+        openBtn.style.padding = '0 6px';
+        openBtn.style.fontSize = '10px';
+        openBtn.textContent = 'Open';
+        openBtn.addEventListener('click', () => chrome.tabs.create({ url: r.url }));
+        right.appendChild(openBtn);
+      }
 
       row.appendChild(name);
-      row.appendChild(badge);
+      row.appendChild(right);
       resultsBox.appendChild(row);
     }
   } else {
     resultsBox.classList.add('hidden');
+  }
+
+  const certActions = document.getElementById('fc-cert-actions');
+  const gradesBtn = document.getElementById('btn-open-grades');
+  const certBtn = document.getElementById('btn-open-cert');
+  if (!state.running && state.phase === 'done') {
+    certActions.classList.remove('hidden');
+    gradesBtn.onclick = () => {
+      const url =
+        state.gradesUrl ||
+        (activeContext?.courseSlug
+          ? `https://www.coursera.org/learn/${activeContext.courseSlug}/home/assignments`
+          : 'https://www.coursera.org/');
+      chrome.tabs.create({ url });
+    };
+    certBtn.onclick = () => {
+      chrome.tabs.create({ url: state.certificateUrl || 'https://www.coursera.org/accomplishments' });
+    };
+  } else {
+    certActions.classList.add('hidden');
   }
 }
 
@@ -235,7 +272,7 @@ async function loadContext() {
     document.getElementById('syllabus-actions').classList.add('hidden');
 
     const activeTab = document.querySelector('.tab.active')?.dataset.tab;
-    if (activeTab !== 'settings') {
+    if (activeTab !== 'settings' && activeTab !== 'complete') {
       document.getElementById('not-coursera-card').classList.remove('hidden');
     }
   }
@@ -246,14 +283,21 @@ async function loadContext() {
 document.getElementById('btn-full-course').addEventListener('click', async () => {
   hideAlert();
   const autoSubmit = document.getElementById('chk-auto-submit').checked;
+  const courseInput = document.getElementById('input-course-url').value.trim();
 
   try {
-    const tab = await getActiveCourseraTab();
-    if (!tab) throw new Error('Open a Coursera course page (/learn/...) first.');
+    const courseraTab = await getActiveCourseraTab();
+    const [currentTab] = await chrome.tabs.query({ active: true, currentWindow: true });
+
+    if (!courseInput && !courseraTab) {
+      throw new Error('Paste a Coursera course link above, or open a /learn/... course page first.');
+    }
+
+    const targetTabId = courseInput ? currentTab?.id || null : courseraTab.id;
 
     setLoading('btn-full-course', true, 'Starting Full Course Mode...');
     chrome.runtime.sendMessage(
-      { action: 'startFullCourseMode', tabId: tab.id, autoSubmit },
+      { action: 'startFullCourseMode', tabId: targetTabId, courseInput, autoSubmit },
       (res) => {
         if (!res?.success) {
           setLoading('btn-full-course', false, 'Complete Entire Course (All-in-One)');
@@ -267,7 +311,9 @@ document.getElementById('btn-full-course').addEventListener('click', async () =>
           mediaTotal: 0,
           quizzes: [],
           results: [],
-          message: 'Phase 1/2: Completing all videos & readings...',
+          message: courseInput
+            ? 'Opening course & starting Phase 1...'
+            : 'Phase 1/2: Completing all videos & readings...',
         });
       }
     );

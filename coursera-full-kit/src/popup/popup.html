@@ -67,11 +67,13 @@
 
     <!-- TAB 1: FULL COURSE & MEDIA COMPLETION -->
     <section id="panel-complete" class="tab-panel active">
-      <div id="complete-actions" class="stack hidden">
-        <!-- Hero 1-Click Full Course Card -->
+      <div class="stack">
+        <!-- Hero 1-Click Full Course Card (Always available via link or active tab) -->
         <div class="card hero-card stack">
           <div class="hero-title">1-Click Full Course Mode</div>
-          <p class="hero-desc">Completes all videos &amp; readings, then opens and solves every quiz/assignment across the course.</p>
+          <p class="hero-desc">Paste any Coursera course link (or use the open tab) to complete videos, readings, practical items &amp; quizzes, then open Grades/Certificate.</p>
+
+          <input type="text" id="input-course-url" placeholder="https://www.coursera.org/learn/course-slug (optional)" autocomplete="off" />
 
           <label class="checkbox-row" for="chk-auto-submit">
             <input type="checkbox" id="chk-auto-submit" checked />
@@ -92,34 +94,40 @@
               <div id="fc-bar" class="progress-fill"></div>
             </div>
             <div id="fc-results" class="fc-results hidden"></div>
+            <div id="fc-cert-actions" class="btn-row hidden">
+              <button id="btn-open-grades" class="btn btn-outline btn-sm" style="flex:1;">Open Grades</button>
+              <button id="btn-open-cert" class="btn btn-primary btn-sm" style="flex:1;">Get Certificate</button>
+            </div>
             <button id="btn-stop-full-course" class="btn btn-danger btn-sm">Stop Full Course Mode</button>
           </div>
         </div>
 
-        <!-- Granular Media Actions -->
-        <div class="btn-row">
-          <button id="btn-skip-current" class="btn btn-primary">
-            <span class="spinner"></span>
-            <span class="btn-label">Current Item</span>
-          </button>
-          <button id="btn-skip-all" class="btn btn-outline">
-            <span class="spinner"></span>
-            <span class="btn-label">Videos &amp; Readings Only</span>
-          </button>
-        </div>
+        <!-- Granular Media Actions (Visible when on a Coursera course tab) -->
+        <div id="complete-actions" class="stack hidden">
+          <div class="btn-row">
+            <button id="btn-skip-current" class="btn btn-primary">
+              <span class="spinner"></span>
+              <span class="btn-label">Current Item</span>
+            </button>
+            <button id="btn-skip-all" class="btn btn-outline">
+              <span class="spinner"></span>
+              <span class="btn-label">Videos &amp; Readings Only</span>
+            </button>
+          </div>
 
-        <div id="bulk-progress" class="card progress-card hidden">
-          <div class="progress-head">
-            <span id="bulk-msg">Initializing...</span>
-            <span id="bulk-pct">0%</span>
+          <div id="bulk-progress" class="card progress-card hidden">
+            <div class="progress-head">
+              <span id="bulk-msg">Initializing...</span>
+              <span id="bulk-pct">0%</span>
+            </div>
+            <div class="progress-track">
+              <div id="bulk-bar" class="progress-fill"></div>
+            </div>
+            <button id="btn-stop-bulk" class="btn btn-danger btn-sm">Stop</button>
           </div>
-          <div class="progress-track">
-            <div id="bulk-bar" class="progress-fill"></div>
-          </div>
-          <button id="btn-stop-bulk" class="btn btn-danger btn-sm">Stop</button>
         </div>
       </div>
-      <p class="hint">Requires an enrolled course. Full Course Mode also requires a Gemini API key in <strong>Settings</strong>.</p>
+      <p class="hint">Requires an enrolled course. External cloud labs/peer reviews are flagged for manual step; certificates require Coursera eligibility.</p>
     </section>
 
     <!-- TAB 2: AI QUIZ SOLVER -->
