@@ -466,6 +466,9 @@ async function runFullCourseMode({
           type: 'info',
         }).catch(() => {});
 
+        const openTabsBefore = await chrome.tabs.query({}).catch(() => []);
+        const preTabIds = new Set(openTabsBefore.map((t) => t.id));
+
         try {
           let res = await sendTabMessage(activeTabId, {
             action: 'processQuizPageForAutoMode',
@@ -484,6 +487,20 @@ async function runFullCourseMode({
             }
             throw err;
           });
+
+          if (res?.status === 'solve_external_lab') {
+            await updateFullCourseState({
+              message: `Phase 2/2: Detecting & solving lab IDE for "${quiz.name}"...`,
+            });
+            res = await trySolveExternalOrFrameLab({
+              mainTabId: activeTabId,
+              preTabIds,
+              quiz,
+              instructions: res.instructions || '',
+              autoSubmit: Boolean(autoSubmit),
+            });
+          }
+
           if (res?.status === 'verify_reload') {
             await updateFullCourseState({
               message: `Phase 2/2: Checking review / completion for "${quiz.name}"...`,
@@ -1105,6 +1122,219 @@ async function resolveAIConfig(overrides = {}) {
   };
 }
 
+function stripCodeFences(rawText) {
+  const txt = String(rawText || '').trim();
+  const fenced = txt.match(/```[a-zA-Z0-9_-]*\n([\s\S]*?)```/);
+  if (fenced?.[1]) return fenced[1].trim();
+  return txt.replace(/^```[a-zA-Z0-9_-]*\s*/i, '').replace(/```$/i, '').trim();
+}
+
+async function runTextPrompt({ cfg, prompt }) {
+  const errors = [];
+  if (cfg.provider === 'manual') {
+    throw new Error('Lab AI requires an automatic provider (Auto, Gemini, Groq, Ollama, or Free Cloud AI).');
+  }
+
+  const dispatchPrimary = async () => {
+    if (cfg.provider === 'pollinations') {
+      const { text, modelUsed } = await callKeylessPublicAI({ prompt });
+      return { text, modelUsed };
+    }
+    if (cfg.provider === 'ollama') {
+      const { text, modelUsed } = await callLocalOllama({ prompt, preferredModel: cfg.ollamaModel });
+      return { text, modelUsed };
+    }
+    if (cfg.provider === 'groq') {
+      if (!cfg.groqApiKeys?.length) throw new Error('Groq API key is missing.');
+      const { text, modelUsed } = await callGroqWithPool({
+        apiKeys: cfg.groqApiKeys,
+        model: cfg.groqModel,
+        prompt,
+      });
+      return { text, modelUsed };
+    }
+    if (cfg.provider === 'custom') {
+      if (!cfg.customEndpoint || !cfg.customModel) {
+        throw new Error('Custom AI endpoint and model are required.');
+      }
+      const { text, modelUsed } = await callOpenAICompatible({
+        endpoint: cfg.customEndpoint,
+        apiKey: cfg.customApiKey,
+        model: cfg.customModel,
+        prompt,
+      });
+      return { text, modelUsed };
+    }
+    if (cfg.provider === 'gemini') {
+      if (!cfg.apiKeys?.length) throw new Error('Gemini API key is missing.');
+      const { text, modelUsed } = await callGeminiWithFallback({
+        prompt,
+        apiKeys: cfg.apiKeys,
+        primaryModel: cfg.geminiModel,
+        autoFallback: cfg.autoFallback,
+      });
+      return { text, modelUsed };
+    }
+    if (cfg.apiKeys?.length > 0) {
+      const { text, modelUsed } = await callGeminiWithFallback({
+        prompt,
+        apiKeys: cfg.apiKeys,
+        primaryModel: cfg.geminiModel,
+        autoFallback: cfg.autoFallback,
+      });
+      return { text, modelUsed };
+    }
+    throw new Error('No primary key configured.');
+  };
+
+  try {
+    return await dispatchPrimary();
+  } catch (err) {
+    errors.push(err.message);
+  }
+
+  if (cfg.provider === 'auto' || cfg.autoCascade) {
+    const runners = [];
+    if (cfg.groqApiKeys?.length > 0 && cfg.provider !== 'groq') {
+      runners.push(() =>
+        callGroqWithPool({ apiKeys: cfg.groqApiKeys, model: cfg.groqModel, prompt })
+      );
+    }
+    if (cfg.apiKeys?.length > 0 && cfg.provider !== 'gemini') {
+      runners.push(() =>
+        callGeminiWithFallback({
+          prompt,
+          apiKeys: cfg.apiKeys,
+          primaryModel: cfg.geminiModel,
+          autoFallback: cfg.autoFallback,
+        })
+      );
+    }
+    runners.push(() => callChromeBuiltinAI(prompt));
+    runners.push(() => callLocalOllama({ prompt, preferredModel: cfg.ollamaModel }));
+    runners.push(() => callKeylessPublicAI({ prompt }));
+
+    for (const run of runners) {
+      try {
+        const res = await run();
+        if (res?.text) return res;
+      } catch (err) {
+        errors.push(err.message);
+      }
+    }
+  }
+
+  throw new Error(errors.join(' | ') || 'AI code generation failed.');
+}
+
+async function generateLabCodeSolution({ fileName, starterCode, instructions }) {
+  const cfg = await resolveAIConfig();
+  const prompt = [
+    'You are solving a Coursera graded programming lab.',
+    fileName ? `Target file: ${fileName}` : '',
+    'Instructions:',
+    instructions || '(Complete the TODO methods cleanly and accurately.)',
+    starterCode ? `\nCurrent file starter/template code:\n${starterCode}` : '',
+    '\nReturn ONLY the complete, runnable, corrected source code for this file with no explanation and no markdown prose.',
+  ]
+    .filter(Boolean)
+    .join('\n');
+
+  const { text, modelUsed } = await runTextPrompt({ cfg, prompt });
+  const code = stripCodeFences(text);
+  if (!code) throw new Error('AI returned empty code.');
+  return { code, modelUsed };
+}
+
+async function solveLabInTab(tabId, { instructions = '', autoSubmit = true } = {}) {
+  try {
+    await chrome.scripting.executeScript({
+      target: { tabId, allFrames: true },
+      files: ['src/content/lab-helper.js'],
+    });
+  } catch (_) {
+    // Ignore if already injected or cross-origin subframes handle themselves via manifest
+  }
+  await sleep(600);
+  try {
+    const res = await rawSendTabMessage(tabId, {
+      action: 'solveLabFrame',
+      instructions,
+      autoSubmit,
+    });
+    if (res?.handled) return res;
+  } catch (_) {
+    // No frame with an editable lab editor responded
+  }
+  return null;
+}
+
+async function trySolveExternalOrFrameLab({
+  mainTabId,
+  preTabIds,
+  quiz,
+  instructions,
+  autoSubmit,
+}) {
+  // 1. Wait briefly for iframe or newly opened lab tab (labs.coursera.org / vocareum.com) to mount
+  await sleep(3200);
+
+  // Check iframes inside main tab first
+  const inlineRes = await solveLabInTab(mainTabId, { instructions, autoSubmit });
+  if (inlineRes?.handled) {
+    if (inlineRes.submitted) {
+      await sleep(3500);
+      return {
+        status: 'submitted',
+        questionsCount: 0,
+        warning: inlineRes.message || 'Solved inline lab editor & submitted.',
+      };
+    }
+    return {
+      status: 'filled',
+      questionsCount: 0,
+      reason: inlineRes.message || 'Filled lab editor; manual Submit needed.',
+    };
+  }
+
+  // 2. Check newly opened external lab tabs
+  const allTabs = await chrome.tabs.query({}).catch(() => []);
+  const newLabTabs = allTabs.filter(
+    (t) =>
+      !preTabIds.has(t.id) &&
+      /labs\.coursera\.org|coursera-labs\.org|vocareum\.com|coursera\.org/i.test(t.url || '')
+  );
+
+  for (const labTab of newLabTabs) {
+    await sleep(3500);
+    const extRes = await solveLabInTab(labTab.id, { instructions, autoSubmit });
+    if (extRes?.handled) {
+      if (extRes.submitted) {
+        await sleep(3500);
+        return {
+          status: 'submitted',
+          questionsCount: 0,
+          warning: extRes.message || 'Solved external lab tab & submitted.',
+        };
+      }
+      return {
+        status: 'filled',
+        questionsCount: 0,
+        reason: extRes.message || 'Filled external lab file; review/submit in lab tab.',
+      };
+    }
+  }
+
+  return {
+    status: 'skipped',
+    questionsCount: 0,
+    reason:
+      newLabTabs.length > 0
+        ? `Opened external lab IDE ("${quiz.name}"); use the floating Lab AI button inside that tab if files require manual navigation.`
+        : 'External lab workspace did not expose a single editable file.',
+  };
+}
+
 async function solveViaBackupCascade({ cfg, prompt, errors }) {
   if (cfg.groqApiKeys?.length > 0 && cfg.provider !== 'groq') {
     try {
@@ -1421,6 +1651,36 @@ chrome.runtime.onMessage.addListener((request, _sender, sendResponse) => {
         }
       })
       .catch((error) => sendResponse({ error: error.message || 'Failed to fetch AI response.' }));
+    return true;
+  }
+
+  if (request.action === 'solveLabCode') {
+    generateLabCodeSolution({
+      fileName: request.fileName,
+      starterCode: request.starterCode,
+      instructions: request.instructions,
+    })
+      .then((res) => sendResponse(res))
+      .catch((error) => sendResponse({ error: error.message || 'Failed to generate lab code.' }));
+    return true;
+  }
+
+  if (request.action === 'solveActiveLabTab' && request.tabId) {
+    solveLabInTab(request.tabId, {
+      instructions: request.instructions || '',
+      autoSubmit: request.autoSubmit !== false,
+    })
+      .then((res) => {
+        if (res?.handled) {
+          sendResponse({ ok: true, ...res });
+        } else {
+          sendResponse({
+            ok: false,
+            error: 'No editable code editor (Monaco, CodeMirror, Ace, or textarea) found in this tab.',
+          });
+        }
+      })
+      .catch((err) => sendResponse({ ok: false, error: err.message }));
     return true;
   }
 

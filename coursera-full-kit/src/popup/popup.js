@@ -455,6 +455,33 @@ document.getElementById('btn-stop-bulk').addEventListener('click', async () => {
   }
 });
 
+document.getElementById('btn-solve-lab').addEventListener('click', async () => {
+  hideAlert();
+  setLoading('btn-solve-lab', true, 'Solving Lab IDE...');
+  try {
+    const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
+    if (!tab?.id) throw new Error('No active browser tab found.');
+    const autoSubmit = document.getElementById('chk-auto-submit').checked;
+    chrome.runtime.sendMessage(
+      { action: 'solveActiveLabTab', tabId: tab.id, autoSubmit },
+      (res) => {
+        setLoading('btn-solve-lab', false, 'AI Solve & Submit Open Lab IDE');
+        if (chrome.runtime.lastError || !res?.ok) {
+          showAlert(
+            'error',
+            chrome.runtime.lastError?.message || res?.error || 'Could not solve lab in this tab.'
+          );
+          return;
+        }
+        showAlert('success', res.message || 'Solved lab editor!');
+      }
+    );
+  } catch (err) {
+    setLoading('btn-solve-lab', false, 'AI Solve & Submit Open Lab IDE');
+    showAlert('error', err.message);
+  }
+});
+
 // ===== QUIZ AI ACTIONS =====
 
 document.getElementById('btn-solve-quiz').addEventListener('click', async () => {

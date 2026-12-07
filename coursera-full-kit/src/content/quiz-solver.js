@@ -1957,6 +1957,29 @@
     }
 
     if (ready.state === 'manual_lab' || ready.state === 'none') {
+      // Check if an inline code editor (Monaco / CodeMirror / Ace / textarea) is already mounted here
+      if (window.CourseraFullKitLab?.hasEditor()) {
+        const inlineLab = await window.CourseraFullKitLab.solveActiveLabFrame({
+          instructions: instructionsBeforeTab,
+          autoSubmit,
+        });
+        if (inlineLab?.handled) {
+          if (inlineLab.submitted) {
+            await sleep(3000);
+            return {
+              status: 'submitted',
+              questionsCount: 0,
+              warning: inlineLab.message || 'Solved inline coding lab & submitted!',
+            };
+          }
+          return {
+            status: 'filled',
+            questionsCount: 0,
+            reason: inlineLab.reason || inlineLab.message || 'Filled lab code; submit manually.',
+          };
+        }
+      }
+
       // Scroll main content down once in case "Mark as complete" is below instructions
       window.scrollTo(0, document.body.scrollHeight);
       await sleep(700);
@@ -1971,8 +1994,8 @@
       }
 
       const ctx = resolvedCtx || root.api?.getCourseContext();
-      if (ctx?.itemType && /lab|widget|plugin|discussion|supplement/i.test(ctx.itemType)) {
-        // On ungradedLab / lab / plugin pages, click Launch lab, handle dialog, mark complete, and call API
+      if (ctx?.itemType && /lab|widget|plugin|discussion|supplement|programming/i.test(ctx.itemType)) {
+        // On ungradedLab / programming / plugin pages, click Launch lab / Open tool and inspect frames or new lab tabs
         const launchBtn = Array.from((getMainScope() || document).querySelectorAll('button, a, [role="button"]')).find(
           (el) => {
             if (!isVisible(el) || isIgnoredHelperInput(el)) return false;
@@ -1985,14 +2008,25 @@
         let clickedLaunch = false;
         if (launchBtn) {
           clickedLaunch = true;
-          root.banner?.show('Full Course Mode: Launching lab & completing item...', 'info');
+          root.banner?.show('Full Course Mode: Launching lab & checking workspace...', 'info');
           clickElement(launchBtn);
           await sleep(1600);
           await handlePreStartDialog();
           checkHonorCodeBoxes();
 
-          const postLaunchDeadline = Date.now() + 6000;
+          const postLaunchDeadline = Date.now() + 5000;
           while (Date.now() < postLaunchDeadline) {
+            if (window.CourseraFullKitLab?.hasEditor()) {
+              const inlineRes = await window.CourseraFullKitLab.solveActiveLabFrame({
+                instructions: instructionsBeforeTab,
+                autoSubmit,
+              });
+              if (inlineRes?.handled) {
+                return inlineRes.submitted
+                  ? { status: 'submitted', questionsCount: 0, warning: inlineRes.message }
+                  : { status: 'filled', questionsCount: 0, reason: inlineRes.reason || inlineRes.message };
+              }
+            }
             const postMarkBtn = findMarkCompleteButton();
             if (postMarkBtn) {
               return completeMarkCompleteFlow(postMarkBtn, ctx);
@@ -2010,6 +2044,13 @@
         }
 
         if (ready.state !== 'questions') {
+          if (/programming/i.test(ctx.itemType) || clickedLaunch || document.querySelector('iframe')) {
+            return {
+              status: 'solve_external_lab',
+              instructions: instructionsBeforeTab,
+              questionsCount: 0,
+            };
+          }
           const apiRes = await root.api.markCurrentItemCompleted({ forceWidget: true });
           if (apiRes?.success) {
             if (await waitForMarkCompleteConfirmation(ctx, 6000)) {
@@ -2019,14 +2060,6 @@
               status: 'verify_reload',
               questionsCount: 0,
               warning: 'Verifying lab completion after refresh...',
-            };
-          }
-          if (clickedLaunch) {
-            await sleep(2500);
-            return {
-              status: 'submitted',
-              questionsCount: 0,
-              warning: 'Launched lab workspace — moving to next module.',
             };
           }
         }
