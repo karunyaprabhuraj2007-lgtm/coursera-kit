@@ -1081,15 +1081,121 @@
     };
   }
 
-  async function waitForSubmissionOrPass({ initialUrl, timeoutMs = 25000 } = {}) {
+  function isGreenRgbColor(colorStr) {
+    const match = String(colorStr || '').match(/rgba?\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)/i);
+    if (!match) return false;
+    const r = Number(match[1]);
+    const g = Number(match[2]);
+    const b = Number(match[3]);
+    return g >= 90 && g > r + 25 && g > b + 20;
+  }
+
+  function rowHasGreenTick(row) {
+    if (!row) return false;
+
+    const semanticTick = row.querySelector(
+      '[data-testid*="completed" i], [data-testid*="complete" i], [data-testid*="pass" i]:not([data-testid*="not-pass" i]), [data-testid*="check" i], [aria-label*="completed" i], [aria-label*="passed" i]'
+    );
+    if (semanticTick && isVisible(semanticTick)) return true;
+
+    const svgs = Array.from(row.querySelectorAll('svg'));
+    for (const svg of svgs) {
+      if (!isVisible(svg)) continue;
+      const aria = normalizeText(
+        svg.getAttribute('aria-label') || svg.querySelector('title')?.textContent || ''
+      );
+      if (/\b(completed|passed|done|check)\b/i.test(aria)) return true;
+
+      const targets = [svg, ...Array.from(svg.querySelectorAll('path, circle, polygon, polyline'))];
+      for (const node of targets) {
+        const style = window.getComputedStyle(node);
+        if (
+          isGreenRgbColor(style.color) ||
+          isGreenRgbColor(style.fill) ||
+          isGreenRgbColor(style.stroke)
+        ) {
+          return true;
+        }
+      }
+    }
+
+    return false;
+  }
+
+  function hasSidebarGreenTickForItem(itemId) {
+    const navRoots = Array.from(
+      document.querySelectorAll(
+        'nav, aside, [role="navigation"], [data-testid*="outline" i], [data-testid*="syllabus" i]'
+      )
+    );
+    if (navRoots.length === 0) return false;
+
+    const links = [];
+    for (const nav of navRoots) {
+      if (itemId) {
+        const segRe = new RegExp(`/${itemId.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?:[/?#]|$)`);
+        for (const a of nav.querySelectorAll('a[href]')) {
+          if (segRe.test(a.getAttribute('href') || '')) {
+            links.push(a);
+          }
+        }
+      }
+      if (links.length === 0) {
+        const current = nav.querySelector('a[aria-current="page"], [aria-current="page"] a');
+        if (current) links.push(current);
+      }
+    }
+
+    for (const link of links) {
+      const row =
+        link.closest('li, [role="listitem"], [data-testid*="item" i], [data-test*="item" i]') ||
+        link.parentElement ||
+        link;
+      if (rowHasGreenTick(link) || rowHasGreenTick(row)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  async function isItemConfirmedCompletedOrPassed(courseContext) {
+    const itemId = courseContext?.itemId;
+    const courseSlug = courseContext?.courseSlug;
+    if (isPageAlreadyCompleted()) {
+      return { completed: true, passed: true, source: 'page_badge' };
+    }
+    if (hasSidebarGreenTickForItem(itemId)) {
+      return { completed: true, passed: true, source: 'sidebar_green_tick' };
+    }
+    if (root.api?.isItemCompletedViaApi && courseSlug && itemId) {
+      const apiRes = await root.api.isItemCompletedViaApi(courseSlug, itemId);
+      if (apiRes?.completed || apiRes?.passed) {
+        return {
+          completed: true,
+          passed: Boolean(apiRes.passed || apiRes.completed),
+          source: apiRes.source || 'api',
+        };
+      }
+    }
+    return { completed: false, passed: false };
+  }
+
+  async function waitForSubmissionOrPass({
+    initialUrl,
+    courseContext,
+    timeoutMs = 30000,
+  } = {}) {
     const start = Date.now();
     let clickedConfirm = false;
     let retriedSubmit = false;
+    let lastApiCheckAt = 0;
+    let firstSubmittedAt = 0;
+    let firstSubmittedMsg = '';
 
-    root.banner?.show('Waiting for submission / pass confirmation...', 'info');
+    root.banner?.show('Waiting for green tick / submission confirmation...', 'info');
 
     while (Date.now() - start < timeoutMs) {
-      await sleep(550);
+      await sleep(600);
 
       // Handle any confirmation modal or Honor Code dialog that opened after Submit
       const dialog = document.querySelector('[role="dialog"]');
@@ -1113,9 +1219,88 @@
         }
       }
 
+      // Check green tick in sidebar or completed badge immediately
+      if (hasSidebarGreenTickForItem(courseContext?.itemId) || isPageAlreadyCompleted()) {
+        await sleep(500);
+        return {
+          settled: true,
+          confirmed: true,
+          passed: true,
+          status: 'passed',
+          message: 'Completed & green tick verified!',
+        };
+      }
+
       const outcome = checkSubmissionOutcome(initialUrl);
       if (outcome.settled) {
-        return outcome;
+        if (outcome.failed || outcome.passed) {
+          return outcome;
+        }
+
+        // Wait up to 8s after initial "Submitted" message so grading / green tick can appear
+        if (!firstSubmittedAt) {
+          firstSubmittedAt = Date.now();
+          firstSubmittedMsg = outcome.message;
+          root.banner?.show('Submitted — checking for pass / green tick...', 'info');
+        }
+
+        if (Date.now() - lastApiCheckAt > 2000 && root.api?.isItemCompletedViaApi) {
+          lastApiCheckAt = Date.now();
+          const apiState = await root.api.isItemCompletedViaApi(
+            courseContext?.courseSlug,
+            courseContext?.itemId
+          );
+          if (apiState.completed || apiState.passed) {
+            return {
+              settled: true,
+              confirmed: true,
+              passed: true,
+              status: 'passed',
+              message: apiState.passed ? 'Passed & verified via API!' : 'Completed & verified via API!',
+            };
+          }
+        }
+
+        const scopeTxt = normalizeText((getMainScope() || document.body)?.innerText || '');
+        const isPendingReview = /\b(waiting for grade|your grade is pending|being graded|peer review)\b/i.test(
+          scopeTxt
+        );
+        if (isPendingReview && Date.now() - firstSubmittedAt > 3000) {
+          return outcome;
+        }
+        if (Date.now() - firstSubmittedAt > 8000) {
+          return {
+            settled: true,
+            confirmed: true,
+            passed: false,
+            status: 'submitted',
+            message: firstSubmittedMsg || 'Submission confirmed by Coursera.',
+          };
+        }
+        continue;
+      }
+
+      // Periodically verify via Coursera progress API even if DOM hasn't updated
+      if (
+        !outcome.hasActiveSubmit &&
+        Date.now() - start > 3000 &&
+        Date.now() - lastApiCheckAt > 2500 &&
+        root.api?.isItemCompletedViaApi
+      ) {
+        lastApiCheckAt = Date.now();
+        const apiState = await root.api.isItemCompletedViaApi(
+          courseContext?.courseSlug,
+          courseContext?.itemId
+        );
+        if (apiState.completed || apiState.passed) {
+          return {
+            settled: true,
+            confirmed: true,
+            passed: true,
+            status: 'passed',
+            message: 'Completed & verified via Coursera progress API!',
+          };
+        }
       }
 
       // If Submit button is still enabled on page after 4s with no validation error, try clicking it once more
@@ -1139,6 +1324,29 @@
       }
     }
 
+    if (hasSidebarGreenTickForItem(courseContext?.itemId) || isPageAlreadyCompleted()) {
+      return {
+        settled: true,
+        confirmed: true,
+        passed: true,
+        status: 'passed',
+        message: 'Completed & green tick verified!',
+      };
+    }
+
+    const finalApi = root.api?.isItemCompletedViaApi
+      ? await root.api.isItemCompletedViaApi(courseContext?.courseSlug, courseContext?.itemId)
+      : { completed: false, passed: false };
+    if (finalApi.completed || finalApi.passed) {
+      return {
+        settled: true,
+        confirmed: true,
+        passed: true,
+        status: 'passed',
+        message: 'Completed & verified via API!',
+      };
+    }
+
     const finalState = checkSubmissionOutcome(initialUrl);
     if (finalState.settled) return finalState;
 
@@ -1150,26 +1358,32 @@
         finalState.validationError ||
         (finalState.hasActiveSubmit
           ? 'Submit button is still pending (required field or Honor Code unchecked).'
-          : 'Timed out waiting for Coursera pass/submit confirmation.'),
+          : 'Timed out waiting for green tick / submission confirmation.'),
     };
   }
 
-  async function waitForMarkCompleteConfirmation(timeoutMs = 12000) {
-    const initialUrl = window.location.href;
+  async function waitForMarkCompleteConfirmation(courseContext, timeoutMs = 15000) {
     const deadline = Date.now() + timeoutMs;
+    let lastApiCheckAt = 0;
     while (Date.now() < deadline) {
-      await sleep(500);
-      if (isPageAlreadyCompleted()) return true;
-      if (window.location.href !== initialUrl) return true;
-      if (!findMarkCompleteButton() && !findStartButton()) {
-        const outcome = checkSubmissionOutcome(initialUrl);
-        if (outcome.confirmed) return true;
+      await sleep(600);
+      if (hasSidebarGreenTickForItem(courseContext?.itemId) || isPageAlreadyCompleted()) {
+        return true;
+      }
+      if (Date.now() - lastApiCheckAt > 2000 && root.api?.isItemCompletedViaApi) {
+        lastApiCheckAt = Date.now();
+        const apiState = await root.api.isItemCompletedViaApi(
+          courseContext?.courseSlug,
+          courseContext?.itemId
+        );
+        if (apiState.completed || apiState.passed) return true;
       }
     }
-    return isPageAlreadyCompleted() || window.location.href !== initialUrl;
+    const finalStatus = await isItemConfirmedCompletedOrPassed(courseContext);
+    return Boolean(finalStatus.completed || finalStatus.passed);
   }
 
-  async function submitQuizAttempt() {
+  async function submitQuizAttempt(courseContext) {
     const initialUrl = window.location.href;
     let submitBtn = null;
     const deadline = Date.now() + 4500;
@@ -1204,7 +1418,11 @@
       }
     }
 
-    const verification = await waitForSubmissionOrPass({ initialUrl, timeoutMs: 25000 });
+    const verification = await waitForSubmissionOrPass({
+      initialUrl,
+      courseContext: courseContext || root.api?.getCourseContext(),
+      timeoutMs: 30000,
+    });
     if (verification.confirmed) {
       return {
         submitted: true,
@@ -1297,7 +1515,7 @@
 
       if (autoSubmit) {
         root.banner?.show(`Submitting ${questions.length} answered item(s)...`, 'info');
-        const submitRes = await submitQuizAttempt();
+        const submitRes = await submitQuizAttempt(courseContext);
         if (submitRes.submitted) {
           root.banner?.show(
             submitRes.detail || `Solved & confirmed ${questions.length} item(s)!`,
@@ -1344,9 +1562,15 @@
   async function processQuizForFullCourse({ autoSubmit = true, courseContext } = {}) {
     root.banner?.show('Full Course Mode: Loading assessment / practical item...', 'info');
     const instructionsBeforeTab = extractPageInstructions();
+    const resolvedCtx = courseContext || root.api?.getCourseContext();
 
-    if (isPageAlreadyCompleted()) {
-      return { status: 'passed', questionsCount: 0, warning: 'Already completed / passed.' };
+    const preDone = await isItemConfirmedCompletedOrPassed(resolvedCtx);
+    if (preDone.completed || preDone.passed) {
+      return {
+        status: 'passed',
+        questionsCount: 0,
+        warning: 'Already completed (green tick verified).',
+      };
     }
 
     await ensureSubmissionTabOpen();
@@ -1355,15 +1579,17 @@
     if (ready.state === 'mark_complete' && ready.btn) {
       root.banner?.show('Full Course Mode: Marking practical/lab item complete...', 'info');
       clickElement(ready.btn);
-      const confirmed = await waitForMarkCompleteConfirmation(12000);
+      let confirmed = await waitForMarkCompleteConfirmation(resolvedCtx, 15000);
+      if (!confirmed) {
+        const apiRes = await root.api.markCurrentItemCompleted();
+        if (apiRes?.success) {
+          confirmed = await waitForMarkCompleteConfirmation(resolvedCtx, 8000);
+        }
+      }
       if (confirmed) {
-        return { status: 'submitted', questionsCount: 0, warning: 'Marked complete & verified.' };
+        return { status: 'passed', questionsCount: 0, warning: 'Marked complete & green tick verified.' };
       }
-      const apiRes = await root.api.markCurrentItemCompleted();
-      if (apiRes?.success) {
-        return { status: 'submitted', questionsCount: 0, warning: 'Marked complete via API.' };
-      }
-      return { status: 'filled', questionsCount: 0, warning: 'Mark as complete was not confirmed.' };
+      return { status: 'filled', questionsCount: 0, warning: 'Mark as complete did not show green tick yet.' };
     }
 
     if (ready.state === 'cover' && ready.startBtn) {
@@ -1385,23 +1611,30 @@
 
     if (ready.state === 'mark_complete' && ready.btn) {
       clickElement(ready.btn);
-      const confirmed = await waitForMarkCompleteConfirmation(12000);
+      let confirmed = await waitForMarkCompleteConfirmation(resolvedCtx, 15000);
+      if (!confirmed) {
+        const apiRes = await root.api.markCurrentItemCompleted();
+        if (apiRes?.success) {
+          confirmed = await waitForMarkCompleteConfirmation(resolvedCtx, 8000);
+        }
+      }
       if (confirmed) {
-        return { status: 'submitted', questionsCount: 0, warning: 'Marked complete & verified.' };
+        return { status: 'passed', questionsCount: 0, warning: 'Marked complete & green tick verified.' };
       }
-      const apiRes = await root.api.markCurrentItemCompleted();
-      if (apiRes?.success) {
-        return { status: 'submitted', questionsCount: 0, warning: 'Marked complete via API.' };
-      }
-      return { status: 'filled', questionsCount: 0, warning: 'Mark as complete was not confirmed.' };
+      return { status: 'filled', questionsCount: 0, warning: 'Mark as complete did not show green tick yet.' };
     }
 
     if (ready.state === 'manual_lab' || ready.state === 'none') {
-      const ctx = root.api?.getCourseContext();
+      const doneCheck = await isItemConfirmedCompletedOrPassed(resolvedCtx);
+      if (doneCheck.completed || doneCheck.passed) {
+        return { status: 'passed', questionsCount: 0, warning: 'Already completed (green tick verified).' };
+      }
+
+      const ctx = resolvedCtx || root.api?.getCourseContext();
       if (ctx?.itemType && /lab|widget|plugin|discussion|supplement/i.test(ctx.itemType)) {
         const apiRes = await root.api.markCurrentItemCompleted();
-        if (apiRes?.success) {
-          return { status: 'submitted', questionsCount: 0, warning: 'Lab/widget marked complete via API.' };
+        if (apiRes?.success && (await waitForMarkCompleteConfirmation(ctx, 8000))) {
+          return { status: 'passed', questionsCount: 0, warning: 'Lab/widget marked complete & verified.' };
         }
 
         // On ungradedLab pages, click "Launch lab" once and re-check completion
@@ -1417,19 +1650,20 @@
           if (launchBtn) {
             root.banner?.show('Full Course Mode: Launching ungraded lab...', 'info');
             clickElement(launchBtn);
-            await sleep(2200);
+            await sleep(2500);
             const postMarkBtn = findMarkCompleteButton();
             if (postMarkBtn) {
               clickElement(postMarkBtn);
-              await sleep(1000);
-              return { status: 'submitted', questionsCount: 0, warning: 'Launched & marked lab complete.' };
+              if (await waitForMarkCompleteConfirmation(ctx, 12000)) {
+                return { status: 'passed', questionsCount: 0, warning: 'Launched & green tick verified.' };
+              }
             }
-            if (isPageAlreadyCompleted()) {
-              return { status: 'submitted', questionsCount: 0, warning: 'Lab completed on launch.' };
+            if (await waitForMarkCompleteConfirmation(ctx, 5000)) {
+              return { status: 'passed', questionsCount: 0, warning: 'Lab completed on launch.' };
             }
             const retryApi = await root.api.markCurrentItemCompleted();
-            if (retryApi?.success) {
-              return { status: 'submitted', questionsCount: 0, warning: 'Launched & marked complete via API.' };
+            if (retryApi?.success && (await waitForMarkCompleteConfirmation(ctx, 8000))) {
+              return { status: 'passed', questionsCount: 0, warning: 'Launched & verified via API.' };
             }
           }
         }

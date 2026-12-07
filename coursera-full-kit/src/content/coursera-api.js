@@ -684,6 +684,64 @@
     return { completed, failed, total, stopped, failedWidgetIds };
   }
 
+  async function isItemCompletedViaApi(courseSlug, itemId) {
+    if (!courseSlug || !itemId) return { completed: false, passed: false };
+
+    const [userId, courseId] = await Promise.all([getUserId(), getCourseId(courseSlug)]);
+    if (!userId || !courseId) return { completed: false, passed: false };
+
+    // 1. Check guidedCourseProgress.v1 for both completion and pass state
+    try {
+      const progressId = `${userId}~${courseId}`;
+      const res = await courseraFetch(
+        `${BASE}/api/guidedCourseProgress.v1/${encodeURIComponent(progressId)}?fields=courseProgressState,itemProgress`
+      );
+      if (res.ok) {
+        const data = await res.json().catch(() => null);
+        const itemProg =
+          data?.elements?.[0]?.itemProgress?.[itemId] ||
+          data?.elements?.[0]?.courseProgressState?.itemProgress?.[itemId];
+        if (itemProg) {
+          const stateStr = String(itemProg.progressState || '').toUpperCase();
+          const passStr = String(itemProg.passingState || '').toUpperCase();
+          const passed =
+            passStr === 'PASSED' ||
+            itemProg.isPassed === true ||
+            itemProg.passed === true;
+          const completed = stateStr === 'COMPLETED' || passed;
+          if (completed || passed) {
+            return { completed: true, passed, source: 'guidedCourseProgress' };
+          }
+        }
+      }
+    } catch (_) {
+      // Fall through to item-level endpoint
+    }
+
+    // 2. Fallback: Check opencourse.v1 item progressState directly
+    const itemUrls = [
+      `${BASE}/api/opencourse.v1/user/${userId}/course/${courseId}/item/${itemId}/progressState`,
+      `${BASE}/api/opencourse.v1/user/${userId}/course/${courseSlug}/item/${itemId}/progressState`,
+    ];
+    for (const url of itemUrls) {
+      try {
+        const res = await courseraFetch(url);
+        if (!res.ok) continue;
+        const data = await res.json().catch(() => null);
+        const stateStr = String(
+          data?.progressState || data?.elements?.[0]?.progressState || ''
+        ).toUpperCase();
+        if (stateStr === 'COMPLETED') {
+          return { completed: true, passed: false, source: 'progressState' };
+        }
+      } catch (_) {
+        // Ignore single-endpoint failures
+      }
+    }
+
+    return { completed: false, passed: false };
+  }
+
   root.api = {
     updateCapture,
     getCourseContext,
@@ -691,6 +749,7 @@
     getUserId,
     getCourseSyllabus,
     getDomLinkObject,
+    isItemCompletedViaApi,
     markWidgetCompleted,
     markCurrentItemCompleted,
     markAllItemsCompleted,

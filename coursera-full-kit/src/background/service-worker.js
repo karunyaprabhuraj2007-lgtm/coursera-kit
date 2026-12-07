@@ -500,7 +500,9 @@ async function runFullCourseMode({ tabId, courseInput, autoSubmit = true, quizze
       }
 
       await updateFullCourseState({
-        message: `Confirmed (${outcome.status}): ${quiz.name} — moving to next...`,
+        message: `Verified (${
+          outcome.status === 'passed' ? 'Green Tick / Passed' : outcome.status
+        }): ${quiz.name} — moving to next...`,
       });
       await sleep(1800);
     }
