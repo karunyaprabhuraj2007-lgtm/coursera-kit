@@ -690,16 +690,67 @@
 
   function getOpenDialog() {
     const dialogs = Array.from(
-      document.querySelectorAll('[role="dialog"], [aria-modal="true"]')
+      document.querySelectorAll('[role="dialog"], [role="alertdialog"], [aria-modal="true"]')
+    ).filter(
+      (d) =>
+        !d.closest('#cfk-nokey-overlay, #cfk-lab-assistant-pill') &&
+        d.id !== 'cfk-nokey-overlay' &&
+        isElementShown(d)
     );
-    return (
-      dialogs.find(
-        (d) =>
-          !d.closest('#cfk-nokey-overlay') &&
-          d.id !== 'cfk-nokey-overlay' &&
-          isElementShown(d)
-      ) || null
+    // Prefer the topmost/last portal dialog that actually contains visible buttons
+    for (let idx = dialogs.length - 1; idx >= 0; idx -= 1) {
+      const d = dialogs[idx];
+      if (d.querySelector('button, a[role="button"]')) {
+        return d;
+      }
+    }
+    return dialogs[dialogs.length - 1] || null;
+  }
+
+  function findModalConfirmSubmitButton() {
+    const confirmRe = /^(yes,?\s*submit|submit(\s*(assignment|quiz|exam|answers|for\s*grading))?|confirm(\s*submit)?|agree|continue)$/i;
+
+    // 1. Check newest/topmost visible dialog/portal first
+    const portals = Array.from(
+      document.querySelectorAll('[role="dialog"], [role="alertdialog"], [aria-modal="true"], [role="presentation"]')
+    ).filter(
+      (d) =>
+        !d.closest('#cfk-nokey-overlay, #cfk-lab-assistant-pill') &&
+        d.id !== 'cfk-nokey-overlay' &&
+        isElementShown(d)
     );
+    for (let idx = portals.length - 1; idx >= 0; idx -= 1) {
+      const portal = portals[idx];
+      const btn =
+        findSubmitButton(portal) ||
+        Array.from(portal.querySelectorAll('button, a[role="button"]')).find(
+          (b) => isVisible(b) && confirmRe.test(normalizeText(b.innerText || b.getAttribute('aria-label')))
+        );
+      if (btn && !btn.disabled) return btn;
+    }
+
+    // 2. Fallback: find a Submit/Confirm button sitting next to a Cancel button (e.g. "Ready to submit?" [Submit] [Cancel])
+    const allButtons = Array.from(document.querySelectorAll('button, a[role="button"]')).filter(
+      (b) => isVisible(b) && !b.disabled && !b.closest('#cfk-nokey-overlay, #cfk-lab-assistant-pill, header, nav')
+    );
+    for (let i = allButtons.length - 1; i >= 0; i -= 1) {
+      const btn = allButtons[i];
+      const txt = normalizeText(btn.innerText || btn.getAttribute('aria-label'));
+      if (!confirmRe.test(txt)) continue;
+      let container = btn.parentElement;
+      for (let d = 0; d < 4 && container && container !== document.body; d += 1) {
+        const containerText = normalizeText(container.innerText);
+        const hasCancel = Array.from(container.querySelectorAll('button, a[role="button"]')).some(
+          (other) => other !== btn && isVisible(other) && /^cancel$/i.test(normalizeText(other.innerText))
+        );
+        if (hasCancel || /ready to submit/i.test(containerText)) {
+          return btn;
+        }
+        container = container.parentElement;
+      }
+    }
+
+    return null;
   }
 
   async function handlePreStartDialog() {
@@ -1433,35 +1484,36 @@
     timeoutMs = 30000,
   } = {}) {
     const start = Date.now();
-    let clickedConfirm = false;
+    let lastConfirmTapAt = 0;
+    let confirmTapCount = 0;
     let extraTapCount = 0;
     let lastTapAt = start;
     let lastApiCheckAt = 0;
     let firstSubmittedAt = 0;
     let firstSubmittedMsg = '';
 
-    root.banner?.show('Submitted — waiting a few seconds for review...', 'info');
+    root.banner?.show('Confirming & submitting assignment...', 'info');
 
     while (Date.now() - start < timeoutMs) {
       await sleep(600);
 
-      // Handle any confirmation modal or Honor Code dialog that opened after Submit
-      const dialog = getOpenDialog();
-      if (dialog) {
+      // Handle any confirmation modal ("Ready to submit?") or Honor Code dialog that opened after Submit
+      const modalConfirmBtn = findModalConfirmSubmitButton();
+      const dialog = getOpenDialog() || (modalConfirmBtn ? modalConfirmBtn.closest('div') : null);
+      if (dialog || modalConfirmBtn) {
         checkHonorCodeBoxes();
         await sleep(250);
-        const confirmBtn =
-          findSubmitButton(dialog) ||
-          Array.from(dialog.querySelectorAll('button, a[role="button"]')).find(
-            (b) =>
-              isVisible(b) &&
-              /^(yes,?\s*submit|submit|confirm|agree|continue|ok)$/i.test(
-                normalizeText(b.innerText)
-              )
-          );
-        if (confirmBtn && !confirmBtn.disabled && !clickedConfirm) {
-          clickedConfirm = true;
-          confirmBtn.click();
+        const confirmBtn = findModalConfirmSubmitButton();
+        if (
+          confirmBtn &&
+          !confirmBtn.disabled &&
+          confirmTapCount < 4 &&
+          Date.now() - lastConfirmTapAt > 1200
+        ) {
+          lastConfirmTapAt = Date.now();
+          confirmTapCount += 1;
+          root.banner?.show('Confirming submission ("Ready to submit?")...', 'info');
+          clickElement(confirmBtn);
           await sleep(1200);
           continue;
         }
@@ -1682,25 +1734,19 @@
     clickElement(submitBtn);
     await sleep(850);
 
-    // Tap 2: Wait briefly for confirmation modal / Honor Code checkbox activation, then tap Submit/Confirm again
+    // Tap 2: Wait briefly for "Ready to submit?" confirmation modal / Honor Code checkbox, then click modal Submit
     let secondBtn = null;
-    const tap2Deadline = Date.now() + 2400;
+    const tap2Deadline = Date.now() + 2600;
     while (Date.now() < tap2Deadline) {
       checkHonorCodeBoxes();
       await sleep(300);
-      const activeDialog = getOpenDialog();
-      secondBtn = activeDialog
-        ? findSubmitButton(activeDialog) ||
-          Array.from(activeDialog.querySelectorAll('button, a[role="button"]')).find(
-            (b) =>
-              isVisible(b) &&
-              /^(yes,?\s*submit|submit|confirm|agree|continue|ok)$/i.test(
-                normalizeText(b.innerText)
-              )
-          )
-        : findSubmitButton(getMainScope()) || findSubmitButton(document);
+      secondBtn = findModalConfirmSubmitButton();
       if (secondBtn && !secondBtn.disabled) break;
-      if (!activeDialog && Date.now() > tap2Deadline - 1200) break;
+      const activeDialog = getOpenDialog();
+      if (!activeDialog && Date.now() > tap2Deadline - 1200) {
+        secondBtn = findSubmitButton(getMainScope()) || findSubmitButton(document);
+        if (secondBtn && !secondBtn.disabled) break;
+      }
     }
 
     if (secondBtn && !secondBtn.disabled) {
