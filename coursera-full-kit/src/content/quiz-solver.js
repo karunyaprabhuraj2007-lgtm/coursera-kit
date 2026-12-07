@@ -1122,6 +1122,27 @@
     return false;
   }
 
+  function getCompletedIdsFromDom() {
+    const completed = new Set();
+    const links = document.querySelectorAll('a[href*="/learn/"]');
+    for (const link of links) {
+      const href = link.getAttribute('href') || '';
+      const match = href.match(/\/learn\/[^/]+\/(?!home(?:\/|$|\?|#))[^/]+\/([^/?#]+)/);
+      if (!match?.[1]) continue;
+      const itemId = match[1];
+      const row =
+        link.closest(
+          'li, tr, [role="listitem"], [role="row"], [data-testid*="item" i], [data-test*="item" i]'
+        ) ||
+        link.parentElement ||
+        link;
+      if (rowHasGreenTick(link) || rowHasGreenTick(row)) {
+        completed.add(itemId);
+      }
+    }
+    return Array.from(completed);
+  }
+
   function hasSidebarGreenTickForItem(itemId) {
     const navRoots = Array.from(
       document.querySelectorAll(
@@ -1742,7 +1763,7 @@
     await sleep(400);
 
     if (autoSubmit) {
-      const submitRes = await submitQuizAttempt();
+      const submitRes = await submitQuizAttempt(root.api?.getCourseContext());
       root.banner?.show(
         submitRes.submitted ? 'Applied & submitted answers!' : `Applied (${submitRes.reason})`,
         submitRes.submitted ? 'success' : 'warning',
@@ -1761,5 +1782,6 @@
     applyRawJsonAnswers,
     solveCurrentQuiz,
     processQuizForFullCourse,
+    getCompletedIdsFromDom,
   };
 })();

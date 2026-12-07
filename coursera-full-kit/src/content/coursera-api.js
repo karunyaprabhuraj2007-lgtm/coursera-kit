@@ -622,9 +622,20 @@
         item.category === 'widget'
     );
 
-    const total = mediaItems.length;
+    const alreadyDoneIds = await getCompletedItemIds(courseSlug, { userId, courseId });
+    const pendingMediaItems = mediaItems.filter((item) => !alreadyDoneIds.has(item.id));
+    const alreadyDoneCount = mediaItems.length - pendingMediaItems.length;
+
+    const total = pendingMediaItems.length;
     if (total === 0) {
-      return { completed: 0, failed: 0, total: 0, stopped: false, failedWidgetIds: [] };
+      return {
+        completed: alreadyDoneCount,
+        failed: 0,
+        total: alreadyDoneCount,
+        skippedAlreadyDone: alreadyDoneCount,
+        stopped: false,
+        failedWidgetIds: [],
+      };
     }
 
     const BATCH_SIZE = 5;
@@ -636,7 +647,9 @@
     onProgress?.({
       current: 0,
       total,
-      message: `Processing 0 / ${total} items...`,
+      message: alreadyDoneCount
+        ? `Skipping ${alreadyDoneCount} completed; processing ${total} incomplete item(s)...`
+        : `Processing 0 / ${total} items...`,
     });
 
     for (let i = 0; i < total; i += BATCH_SIZE) {
@@ -645,7 +658,7 @@
         break;
       }
 
-      const batch = mediaItems.slice(i, i + BATCH_SIZE);
+      const batch = pendingMediaItems.slice(i, i + BATCH_SIZE);
       await Promise.all(
         batch.map(async (item) => {
           try {
@@ -682,6 +695,49 @@
     }
 
     return { completed, failed, total, stopped, failedWidgetIds };
+  }
+
+  async function getCompletedItemIds(courseSlug, { userId: knownUserId, courseId: knownCourseId } = {}) {
+    const completedIds = new Set();
+    try {
+      const domIds = root.quiz?.getCompletedIdsFromDom?.() || [];
+      for (const id of domIds) completedIds.add(id);
+    } catch (_) {
+      // Ignore DOM scan failures
+    }
+
+    if (!courseSlug) return completedIds;
+
+    const [userId, courseId] = await Promise.all([
+      knownUserId || getUserId(),
+      knownCourseId || getCourseId(courseSlug),
+    ]);
+    if (!userId || !courseId) return completedIds;
+
+    try {
+      const progressId = `${userId}~${courseId}`;
+      const res = await courseraFetch(
+        `${BASE}/api/guidedCourseProgress.v1/${encodeURIComponent(progressId)}?fields=courseProgressState,itemProgress`
+      );
+      if (res.ok) {
+        const data = await res.json().catch(() => null);
+        const itemMap =
+          data?.elements?.[0]?.itemProgress ||
+          data?.elements?.[0]?.courseProgressState?.itemProgress ||
+          {};
+        for (const [id, info] of Object.entries(itemMap)) {
+          const stateStr = String(info?.progressState || '').toUpperCase();
+          const passStr = String(info?.passingState || '').toUpperCase();
+          if (stateStr === 'COMPLETED' || passStr === 'PASSED' || info?.isPassed === true || info?.passed === true) {
+            completedIds.add(id);
+          }
+        }
+      }
+    } catch (_) {
+      // Non-fatal fallback
+    }
+
+    return completedIds;
   }
 
   async function isItemCompletedViaApi(courseSlug, itemId) {
@@ -749,6 +805,7 @@
     getUserId,
     getCourseSyllabus,
     getDomLinkObject,
+    getCompletedItemIds,
     isItemCompletedViaApi,
     markWidgetCompleted,
     markCurrentItemCompleted,

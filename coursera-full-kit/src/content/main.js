@@ -218,19 +218,26 @@
         return false;
       }
 
-      root.api
-        .getCourseSyllabus(context.courseSlug)
-        .then((syllabus) => {
-          const quizzes = syllabus.items.filter(
+      (async () => {
+        try {
+          const [syllabus, completedIds] = await Promise.all([
+            root.api.getCourseSyllabus(context.courseSlug),
+            root.api.getCompletedItemIds(context.courseSlug),
+          ]);
+          const allQuizzes = syllabus.items.filter(
             (item) => item.category === 'assessment' || item.category === 'widget'
           );
+          const quizzes = allQuizzes.filter((item) => !completedIds.has(item.id));
           sendResponse({
             success: true,
             courseSlug: context.courseSlug,
             quizzes,
+            alreadyCompletedCount: allQuizzes.length - quizzes.length,
           });
-        })
-        .catch((err) => sendResponse({ success: false, error: err.message }));
+        } catch (err) {
+          sendResponse({ success: false, error: err.message });
+        }
+      })();
       return true;
     }
 
@@ -245,15 +252,18 @@
         try {
           const syllabus = await root.api.getCourseSyllabus(context.courseSlug);
           const mediaResult = await runBulkCompletion({ suppressDoneBanner: true });
-          const quizzes = syllabus.items.filter(
+          const completedIds = await root.api.getCompletedItemIds(context.courseSlug);
+          const allQuizzes = syllabus.items.filter(
             (item) => item.category === 'assessment' || item.category === 'widget'
           );
+          const quizzes = allQuizzes.filter((item) => !completedIds.has(item.id));
           sendResponse({
             success: mediaResult.success,
             error: mediaResult.error,
             summary: mediaResult.summary,
             courseSlug: context.courseSlug,
             quizzes,
+            alreadyCompletedCount: allQuizzes.length - quizzes.length,
           });
         } catch (err) {
           sendResponse({ success: false, error: err.message });
@@ -301,7 +311,10 @@
     }
 
     if (message.action === 'getDomItemLinks') {
-      sendResponse({ links: root.api?.getDomLinkObject() || {} });
+      sendResponse({
+        links: root.api?.getDomLinkObject() || {},
+        completedIds: root.quiz?.getCompletedIdsFromDom?.() || [],
+      });
       return false;
     }
 

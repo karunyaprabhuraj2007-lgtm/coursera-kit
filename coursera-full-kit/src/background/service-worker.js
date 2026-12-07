@@ -278,6 +278,7 @@ async function runFullCourseMode({ tabId, courseInput, autoSubmit = true, quizze
     let quizzes = [];
     let mediaTotal = 0;
     let mediaCompleted = 0;
+    let preCompletedQuizCount = 0;
     let resolvedSlug = targetSlug;
 
     if (quizzesOnly) {
@@ -287,6 +288,7 @@ async function runFullCourseMode({ tabId, courseInput, autoSubmit = true, quizze
         throw new Error(quizRes?.error || 'Could not load course assessments.');
       }
       quizzes = quizRes.quizzes || [];
+      preCompletedQuizCount = quizRes.alreadyCompletedCount || 0;
       resolvedSlug = quizRes.courseSlug || targetSlug;
     } else {
       const mediaRes = await sendTabMessage(activeTabId, { action: 'runMediaAndGetQuizzes' });
@@ -307,6 +309,7 @@ async function runFullCourseMode({ tabId, courseInput, autoSubmit = true, quizze
       }
 
       quizzes = mediaRes.quizzes || [];
+      preCompletedQuizCount = mediaRes.alreadyCompletedCount || 0;
       mediaTotal = mediaRes.summary?.total || 0;
       mediaCompleted = mediaRes.summary?.completed || 0;
       resolvedSlug = mediaRes.courseSlug || targetSlug;
@@ -327,7 +330,9 @@ async function runFullCourseMode({ tabId, courseInput, autoSubmit = true, quizze
     });
 
     if (quizzes.length === 0) {
-      const doneMsg = `Full Course Complete! Completed ${mediaCompleted}/${mediaTotal} videos & readings (no quizzes found).`;
+      const doneMsg = preCompletedQuizCount
+        ? `All ${preCompletedQuizCount} assessment/lab item(s) are already completed! Media: ${mediaCompleted}/${mediaTotal}.`
+        : `Full Course Complete! Completed ${mediaCompleted}/${mediaTotal} videos & readings (no incomplete quizzes found).`;
       if (gradesUrl) {
         await navigateAndWaitForContent(activeTabId, gradesUrl).catch(() => {});
       }
@@ -345,22 +350,26 @@ async function runFullCourseMode({ tabId, courseInput, autoSubmit = true, quizze
       return;
     }
 
-    // Phase 2: Resolve exact live URLs from /home/assignments, then visit each assessment/lab
+    // Phase 2: Resolve exact live URLs from /home/assignments & skip any green-ticked items, then visit ONLY incomplete items
     if (gradesUrl) {
       await updateFullCourseState({
         phase: 'quizzes',
-        message: 'Phase 2/2: Resolving live quiz & practical assignment links...',
+        message: 'Phase 2/2: Finding incomplete quizzes & live assignment links...',
       });
       const assignmentsReady = await navigateAndWaitForContent(activeTabId, gradesUrl).catch(
         () => false
       );
       if (assignmentsReady) {
         let liveLinks = {};
+        const domCompletedSet = new Set();
         const linkDeadline = Date.now() + 8000;
         while (Date.now() < linkDeadline) {
           const linkRes = await sendTabMessage(activeTabId, { action: 'getDomItemLinks' }).catch(
             () => null
           );
+          if (linkRes?.completedIds) {
+            for (const id of linkRes.completedIds) domCompletedSet.add(id);
+          }
           if (linkRes?.links && Object.keys(linkRes.links).length > 0) {
             liveLinks = linkRes.links;
             break;
@@ -372,13 +381,35 @@ async function runFullCourseMode({ tabId, courseInput, autoSubmit = true, quizze
             q.url = liveLinks[q.id];
           }
         }
+        const beforeFilter = quizzes.length;
+        quizzes = quizzes.filter((q) => !domCompletedSet.has(q.id));
+        preCompletedQuizCount += beforeFilter - quizzes.length;
       }
+    }
+
+    if (quizzes.length === 0) {
+      const doneMsg = `All ${preCompletedQuizCount} assessment/lab item(s) already have green ticks! Media: ${mediaCompleted}/${mediaTotal}.`;
+      await updateFullCourseState({
+        running: false,
+        phase: 'done',
+        quizzes: [],
+        message: doneMsg,
+      });
+      await sendTabMessage(activeTabId, {
+        action: 'showBanner',
+        text: doneMsg,
+        type: 'success',
+        autoHideMs: 6500,
+      }).catch(() => {});
+      return;
     }
 
     await updateFullCourseState({
       phase: 'quizzes',
       quizzes,
-      message: `Phase 2/2: Starting ${quizzes.length} quiz/practical item(s)...`,
+      message: preCompletedQuizCount
+        ? `Skipped ${preCompletedQuizCount} completed item(s); starting ${quizzes.length} incomplete item(s)...`
+        : `Phase 2/2: Starting ${quizzes.length} incomplete quiz/practical item(s)...`,
     });
 
     for (let i = 0; i < quizzes.length; i += 1) {
