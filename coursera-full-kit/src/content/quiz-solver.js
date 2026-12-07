@@ -1029,6 +1029,31 @@
     );
   }
 
+  function parseGradeAndPassMark(scopeText) {
+    const passMatch =
+      scopeText.match(/to\s*pass[^0-9]{0,16}(\d{1,3})\s*%/i) ||
+      scopeText.match(/(\d{1,3})\s*%\s*(?:or\s*(?:higher|above|more))?\s*to\s*pass/i) ||
+      scopeText.match(/pass(?:ing)?\s*(?:grade|score|mark|threshold)\s*:?\s*(\d{1,3})\s*%/i);
+    const passThreshold = passMatch ? Math.min(100, Math.max(1, Number(passMatch[1]))) : 80;
+
+    const gradeMatch = scopeText.match(
+      /(?:your\s*grade|grade\s*(?:received)?|final\s*grade|highest\s*grade|score|you\s*received|received)\s*:?\s*(\d{1,3})\s*%/i
+    );
+    if (gradeMatch) {
+      return { actualGrade: Number(gradeMatch[1]), passThreshold };
+    }
+
+    const ptsMatch = scopeText.match(/\b(\d+(?:\.\d+)?)\s*\/\s*(\d+(?:\.\d+)?)\s*points?\b/i);
+    if (ptsMatch && Number(ptsMatch[2]) > 0) {
+      return {
+        actualGrade: Math.round((Number(ptsMatch[1]) / Number(ptsMatch[2])) * 100),
+        passThreshold,
+      };
+    }
+
+    return { actualGrade: null, passThreshold };
+  }
+
   function checkSubmissionOutcome(initialUrl) {
     const scope = getMainScope() || document.body;
     const scopeText = normalizeText(scope?.innerText || '');
@@ -1046,12 +1071,15 @@
     );
 
     const startBtn = findStartButton();
+    const { actualGrade, passThreshold } = parseGradeAndPassMark(scopeText);
+    const belowPassMark = actualGrade !== null && actualGrade < passThreshold;
+    const metPassMark = actualGrade !== null && actualGrade >= passThreshold;
 
-    // 2. Explicit failure / did not pass (when no active unanswered form submit remains)
+    // 2. Explicit failure / did not pass pass-mark check (when no active unanswered form submit remains)
     const failedMatch = scopeText.match(
-      /(you didn['’]?t pass|did not pass|not passed|try again to pass|keep trying|your grade:\s*[0-5]?\d%|score:\s*[0-5]?\d%)/i
+      /(you didn['’]?t pass|did not pass|not passed|try again to pass|keep trying)/i
     );
-    if (failedMatch && !activeSubmit) {
+    if ((failedMatch || belowPassMark) && !activeSubmit && !dialog && !startBtn) {
       return {
         settled: true,
         confirmed: false,
@@ -1059,33 +1087,41 @@
         failed: true,
         canRetry: Boolean(retryBtn),
         retryBtn,
-        message: 'Assignment graded below passing threshold.',
+        message:
+          actualGrade !== null
+            ? `Score ${actualGrade}% is below ${passThreshold}% pass mark.`
+            : 'Assignment graded below passing threshold.',
       };
     }
 
-    // 3. Explicit pass or completed badge
+    // 3. Explicit pass mark met or completed badge
     const passedBadge = Boolean(
       scope?.querySelector(
         '[data-testid="completed-badge"], [data-testid="passed-badge"], [data-testid="pass-badge"]'
       )
     );
     const passedMatch = scopeText.match(
-      /\b(you passed|congratulations!?\s*you passed|assignment passed|quiz passed)\b/i
+      /\b(you passed|congratulations!?\s*you passed|assignment passed|quiz passed|passed)\b/i
     );
-    const highGradeMatch = scopeText.match(/\b(grade\s*(received)?|score)\s*:?\s*(8\d|9\d|100)%/i);
+    const isActuallyPassedHeading =
+      passedMatch &&
+      !/\b(not|didn['’]?t|did not|once you|when you|have not)\s+passed\b/i.test(scopeText);
+
     if (
-      (isPageAlreadyCompleted() || passedBadge || passedMatch || highGradeMatch) &&
+      (isPageAlreadyCompleted() || passedBadge || isActuallyPassedHeading || metPassMark) &&
       !activeSubmit &&
       !dialog &&
       (!startBtn || isPageAlreadyCompleted())
     ) {
-      const pctMatch = scopeText.match(/\b(\d{1,3})%/);
       return {
         settled: true,
         confirmed: true,
         passed: true,
         status: 'passed',
-        message: pctMatch ? `Passed (${pctMatch[1]}%)` : 'Passed & confirmed.',
+        message:
+          actualGrade !== null
+            ? `Passed (${actualGrade}% >= ${passThreshold}% pass mark)!`
+            : 'Passed & confirmed!',
       };
     }
 
@@ -1343,11 +1379,11 @@
           return outcome;
         }
 
-        // Wait ~4s on the review/feedback screen (green tick does not always render immediately), then proceed
+        // Wait ~4s (or up to 10s if Coursera is still actively grading) to verify pass mark, then proceed
         if (!firstSubmittedAt) {
           firstSubmittedAt = Date.now();
           firstSubmittedMsg = outcome.message;
-          root.banner?.show('Submitted! Viewing review for a few seconds...', 'info');
+          root.banner?.show('Submitted! Checking pass mark & review...', 'info');
         }
 
         if (Date.now() - lastApiCheckAt > 1800 && root.api?.isItemCompletedViaApi) {
@@ -1357,26 +1393,31 @@
             courseContext?.itemId
           );
           if (apiState.completed || apiState.passed) {
-            await sleep(2500);
+            await sleep(2200);
             return {
               settled: true,
               confirmed: true,
               passed: true,
               status: 'passed',
               message: apiState.passed
-                ? 'Submitted & passed — moving to next!'
+                ? 'Pass mark verified — moving to next!'
                 : 'Submitted & verified — moving to next!',
             };
           }
         }
 
-        if (Date.now() - firstSubmittedAt >= 4000) {
+        const scopeTxt = normalizeText((getMainScope() || document.body)?.innerText || '');
+        const isStillGrading = /\b(grading your|calculating|loading.*grade|evaluating)\b/i.test(
+          scopeTxt
+        );
+        const waitTargetMs = isStillGrading ? 10000 : 4000;
+        if (Date.now() - firstSubmittedAt >= waitTargetMs) {
           return {
             settled: true,
             confirmed: true,
             passed: false,
             status: 'submitted',
-            message: firstSubmittedMsg || 'Submitted & reviewed — moving to next module.',
+            message: firstSubmittedMsg || 'Submitted & reviewed — moving to next iteration.',
           };
         }
         continue;
