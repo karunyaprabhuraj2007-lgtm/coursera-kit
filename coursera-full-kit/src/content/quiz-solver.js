@@ -626,42 +626,62 @@
     return false;
   }
 
+  function getCheckboxContextText(el) {
+    const parts = [
+      el.getAttribute('aria-label'),
+      el.closest('label')?.innerText,
+      el.closest('[data-testid*="honor" i], [data-testid*="agreement" i], [data-testid*="checkbox" i]')?.innerText,
+    ];
+    const labelledBy = el.getAttribute('aria-labelledby');
+    if (labelledBy) {
+      for (const id of labelledBy.split(/\s+/)) {
+        const ref = document.getElementById(id);
+        if (ref?.innerText) parts.push(ref.innerText);
+      }
+    }
+    let cur = el.parentElement;
+    for (let depth = 0; depth < 4 && cur && cur !== document.body; depth += 1) {
+      if (/^(main|form)$/i.test(cur.tagName)) break;
+      if (cur.innerText && cur.innerText.length < 450) {
+        parts.push(cur.innerText);
+      }
+      cur = cur.parentElement;
+    }
+    return normalizeText(parts.filter(Boolean).join(' '));
+  }
+
   function checkHonorCodeBoxes() {
     let checkedAny = false;
 
     const inputs = Array.from(document.querySelectorAll('input[type="checkbox"]'));
     for (const cb of inputs) {
-      if (cb.closest('.rc-Option')) continue;
+      if (cb.closest('.rc-Option') || cb.closest('#cfk-nokey-overlay')) continue;
       if (cb.checked) continue;
 
-      const labelText = normalizeText(
-        cb.closest('label')?.innerText ||
-          cb.parentElement?.innerText ||
-          cb.parentElement?.parentElement?.innerText ||
-          cb.getAttribute('aria-label')
-      );
+      const labelText = getCheckboxContextText(cb);
       if (
-        /honor|agree|understand|own work|acknowledge|terms|attest|academic|integrity/.test(
+        /honor|agree|understand|own work|acknowledge|terms|attest|academic|integrity|i,\s*.*,?\s*understand/.test(
           labelText
         ) ||
         cb.closest('[data-testid*="honor"], [data-testid*="agreement"]')
       ) {
-        cb.scrollIntoView({ block: 'center' });
-        cb.click();
+        cb.scrollIntoView({ block: 'center', behavior: 'instant' });
+        clickElement(cb);
+        if (!cb.checked && cb.closest('label')) {
+          clickElement(cb.closest('label'));
+        }
         checkedAny = true;
       }
     }
 
     const roleBoxes = Array.from(document.querySelectorAll('[role="checkbox"]'));
     for (const rb of roleBoxes) {
-      if (rb.closest('.rc-Option')) continue;
+      if (rb.closest('.rc-Option') || rb.closest('#cfk-nokey-overlay')) continue;
       if (rb.getAttribute('aria-checked') === 'true') continue;
-      const labelText = normalizeText(
-        rb.innerText || rb.closest('label')?.innerText || rb.parentElement?.innerText
-      );
-      if (/honor|agree|understand|own work|acknowledge|terms|attest/.test(labelText)) {
-        rb.scrollIntoView({ block: 'center' });
-        rb.click();
+      const labelText = getCheckboxContextText(rb);
+      if (/honor|agree|understand|own work|acknowledge|terms|attest|academic|integrity/.test(labelText)) {
+        rb.scrollIntoView({ block: 'center', behavior: 'instant' });
+        clickElement(rb);
         checkedAny = true;
       }
     }
@@ -672,12 +692,12 @@
   function findSubmitButton(scope = document, { allowPreview = false } = {}) {
     const testIdMatches = Array.from(
       scope.querySelectorAll(
-        '[data-testid*="submit" i], button[type="submit"], input[type="submit"]'
+        'button[data-testid*="submit" i], input[data-testid*="submit" i], a[data-testid*="submit" i], [role="button"][data-testid*="submit" i], button[type="submit"], input[type="submit"]'
       )
     );
     const validTestId = testIdMatches.find((el) => {
-      if (!isVisible(el)) return false;
-      if (el.closest('header, nav, [role="search"]')) return false;
+      if (!isVisible(el) || isIgnoredHelperInput(el)) return false;
+      if (el.closest('header, nav, [role="search"], #cfk-nokey-overlay')) return false;
       const txt = normalizeText(el.innerText || el.value || el.getAttribute('aria-label'));
       return !/search|filter|cancel|close/.test(txt);
     });
@@ -703,7 +723,7 @@
 
     return (
       buttons.find((btn) => {
-        if (!isVisible(btn)) return false;
+        if (!isVisible(btn) || isIgnoredHelperInput(btn)) return false;
         if (btn.closest('header, nav, [role="search"], #cfk-nokey-overlay')) return false;
         const txt = normalizeText(
           btn.innerText || btn.value || btn.getAttribute('aria-label')
@@ -1268,7 +1288,8 @@
   } = {}) {
     const start = Date.now();
     let clickedConfirm = false;
-    let retriedSubmit = false;
+    let extraTapCount = 0;
+    let lastTapAt = start;
     let lastApiCheckAt = 0;
     let firstSubmittedAt = 0;
     let firstSubmittedMsg = '';
@@ -1384,23 +1405,23 @@
         }
       }
 
-      // If Submit button is still enabled on page after 4s with no validation error, try clicking it once more
+      // If Submit button is still enabled on page, re-check Honor Code and tap Submit again (up to 2 extra taps)
       if (
-        !retriedSubmit &&
-        Date.now() - start > 4000 &&
+        extraTapCount < 2 &&
+        Date.now() - lastTapAt > 2000 &&
         outcome.hasActiveSubmit &&
         !outcome.activeSubmitDisabled &&
         !outcome.busy &&
         !outcome.validationError
       ) {
-        retriedSubmit = true;
+        extraTapCount += 1;
+        lastTapAt = Date.now();
         checkHonorCodeBoxes();
-        await sleep(200);
+        await sleep(250);
         const btn = findSubmitButton(getMainScope()) || findSubmitButton(document);
         if (btn && !btn.disabled) {
-          btn.scrollIntoView({ block: 'center' });
-          btn.click();
-          await sleep(900);
+          clickElement(btn);
+          await sleep(800);
         }
       }
     }
@@ -1504,20 +1525,30 @@
       return { submitted: false, reason: 'Submit button not found on page.' };
     }
 
-    submitBtn.scrollIntoView({ block: 'center' });
-    const wasPreview = /^preview$/i.test(normalizeText(submitBtn.innerText));
-    submitBtn.click();
-    await sleep(900);
+    // Tap 1: Scroll cleanly, ensure Honor Code boxes are checked, and click Submit
+    checkHonorCodeBoxes();
+    await sleep(200);
+    clickElement(submitBtn);
+    await sleep(850);
 
-    if (wasPreview) {
-      checkHonorCodeBoxes();
-      await sleep(350);
-      const nextSubmit = findSubmitButton(document);
-      if (nextSubmit) {
-        nextSubmit.scrollIntoView({ block: 'center' });
-        nextSubmit.click();
-        await sleep(900);
-      }
+    // Tap 2: Double-tap Submit / confirmation CTA (Coursera often needs a second tap after Preview, Honor Code, or modal confirm)
+    checkHonorCodeBoxes();
+    await sleep(250);
+    const activeDialog = document.querySelector('[role="dialog"]');
+    const secondBtn = activeDialog
+      ? findSubmitButton(activeDialog) ||
+        Array.from(activeDialog.querySelectorAll('button, a[role="button"]')).find(
+          (b) =>
+            isVisible(b) &&
+            /^(yes,?\s*submit|submit|confirm|agree|continue|ok)$/i.test(
+              normalizeText(b.innerText)
+            )
+        )
+      : findSubmitButton(getMainScope()) || findSubmitButton(document);
+
+    if (secondBtn && !secondBtn.disabled) {
+      clickElement(secondBtn);
+      await sleep(900);
     }
 
     const verification = await waitForSubmissionOrPass({
