@@ -12,10 +12,15 @@
       .toLowerCase();
   }
 
-  function isVisible(el) {
-    if (!el || el.disabled || el.getAttribute('aria-disabled') === 'true') return false;
+  function isElementShown(el) {
+    if (!el) return false;
     const rect = el.getBoundingClientRect();
     return rect.width > 0 && rect.height > 0;
+  }
+
+  function isVisible(el) {
+    if (!el || el.disabled || el.getAttribute('aria-disabled') === 'true') return false;
+    return isElementShown(el);
   }
 
   function getMainScope() {
@@ -554,10 +559,13 @@
 
     const btns = Array.from(scope.querySelectorAll('button, [role="button"]'));
     const hasCompletedBtn = btns.some((b) => {
-      if (!isVisible(b)) return false;
+      if (!isElementShown(b)) return false;
       if (b.closest('header, nav, aside, [role="navigation"], #cfk-nokey-overlay')) return false;
       const txt = normalizeText(b.innerText || b.getAttribute('aria-label'));
-      return /^completed$/i.test(txt) || b.getAttribute('aria-pressed') === 'true' && /complete/i.test(txt);
+      return (
+        /^completed$/i.test(txt) ||
+        (b.getAttribute('aria-pressed') === 'true' && /complete/i.test(txt))
+      );
     });
     if (hasCompletedBtn) return true;
 
@@ -1108,7 +1116,7 @@
     const r = Number(match[1]);
     const g = Number(match[2]);
     const b = Number(match[3]);
-    return g >= 90 && g > r + 25 && g > b + 20;
+    return g >= 80 && g > r + 20 && g >= b + 12;
   }
 
   function rowHasGreenTick(row) {
@@ -1120,7 +1128,7 @@
       )
     );
     for (const el of exactBadges) {
-      if (!isVisible(el)) continue;
+      if (!isElementShown(el)) continue;
       const tid = (el.getAttribute('data-testid') || '').toLowerCase();
       if (tid === 'completed-badge' || tid === 'completed-icon' || tid === 'passed-badge') {
         return true;
@@ -1137,7 +1145,7 @@
 
     const svgs = Array.from(row.querySelectorAll('svg'));
     for (const svg of svgs) {
-      if (!isVisible(svg)) continue;
+      if (!isElementShown(svg)) continue;
       const aria = normalizeText(
         svg.getAttribute('aria-label') || svg.querySelector('title')?.textContent || ''
       );
@@ -1149,7 +1157,11 @@
         return true;
       }
 
-      const targets = [svg, ...Array.from(svg.querySelectorAll('path, circle, polygon, polyline'))];
+      const targets = [
+        svg,
+        svg.parentElement,
+        ...Array.from(svg.querySelectorAll('path, circle, polygon, polyline')),
+      ].filter(Boolean);
       for (const node of targets) {
         const style = window.getComputedStyle(node);
         if (
@@ -1682,7 +1694,7 @@
       }
     }
 
-    const apiRes = await root.api.markCurrentItemCompleted();
+    const apiRes = await root.api.markCurrentItemCompleted({ forceWidget: true });
     if (apiRes?.success) {
       confirmed = await waitForMarkCompleteConfirmation(resolvedCtx, 6000);
       if (confirmed) {
@@ -1693,6 +1705,14 @@
         status: 'verify_reload',
         questionsCount: 0,
         warning: 'Verifying green tick after page refresh...',
+      };
+    }
+
+    if (!findMarkCompleteButton()) {
+      return {
+        status: 'verify_reload',
+        questionsCount: 0,
+        warning: 'Mark button cleared — refreshing once to confirm green tick...',
       };
     }
 

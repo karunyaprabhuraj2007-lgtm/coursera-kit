@@ -554,7 +554,7 @@
     };
   }
 
-  async function markCurrentItemCompleted() {
+  async function markCurrentItemCompleted({ forceWidget = false } = {}) {
     const context = getCourseContext();
     if (!context || !context.isLessonPage) {
       return {
@@ -566,6 +566,7 @@
     const { courseSlug, itemType, itemId } = context;
 
     if (
+      !forceWidget &&
       itemType !== 'lecture' &&
       itemType !== 'supplement' &&
       !/lab|widget|plugin|discussion/i.test(itemType)
