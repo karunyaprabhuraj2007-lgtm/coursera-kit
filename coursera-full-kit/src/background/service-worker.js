@@ -478,6 +478,30 @@ async function runFullCourseMode({ tabId, courseInput, autoSubmit = true, quizze
             }
             throw err;
           });
+          if (res?.status === 'verify_reload') {
+            await updateFullCourseState({
+              message: `Phase 2/2: Reloading "${quiz.name}" to verify green tick...`,
+            });
+            const reloaded = await navigateAndWaitForContent(activeTabId, quiz.url);
+            if (reloaded) {
+              await sleep(1200);
+              const checkRes = await sendTabMessage(activeTabId, {
+                action: 'checkCurrentItemCompleted',
+              }).catch(() => ({ completed: false }));
+              res = checkRes?.completed
+                ? {
+                    status: 'passed',
+                    questionsCount: 0,
+                    warning: `Green tick verified after reload (${checkRes.source || 'verified'}).`,
+                  }
+                : {
+                    status: 'filled',
+                    questionsCount: 0,
+                    reason: 'Mark as complete did not show green tick even after page reload.',
+                  };
+            }
+          }
+
           outcome = {
             id: quiz.id,
             name: quiz.name,

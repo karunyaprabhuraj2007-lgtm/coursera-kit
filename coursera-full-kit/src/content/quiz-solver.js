@@ -544,11 +544,30 @@
   function isPageAlreadyCompleted() {
     const scope = getMainScope();
     if (!scope) return false;
-    if (scope.querySelector('[data-testid="completed-badge"]')) return true;
-    const btns = Array.from(scope.querySelectorAll('button'));
-    return btns.some((b) => {
-      const txt = normalizeText(b.innerText);
-      return (b.disabled || b.getAttribute('aria-disabled') === 'true') && /^completed$/i.test(txt);
+    if (
+      scope.querySelector(
+        '[data-testid="completed-badge"], [data-testid="completed-icon"], [data-testid="passed-badge"]'
+      )
+    ) {
+      return true;
+    }
+
+    const btns = Array.from(scope.querySelectorAll('button, [role="button"]'));
+    const hasCompletedBtn = btns.some((b) => {
+      if (!isVisible(b)) return false;
+      if (b.closest('header, nav, aside, [role="navigation"], #cfk-nokey-overlay')) return false;
+      const txt = normalizeText(b.innerText || b.getAttribute('aria-label'));
+      return /^completed$/i.test(txt) || b.getAttribute('aria-pressed') === 'true' && /complete/i.test(txt);
+    });
+    if (hasCompletedBtn) return true;
+
+    const checkedBoxes = Array.from(scope.querySelectorAll('input[type="checkbox"]'));
+    return checkedBoxes.some((cb) => {
+      if (!cb.checked || cb.closest('.rc-Option')) return false;
+      const txt = normalizeText(
+        cb.closest('label')?.innerText || cb.parentElement?.innerText || cb.getAttribute('aria-label')
+      );
+      return /mark\s*(as\s*)?complete/i.test(txt);
     });
   }
 
@@ -1196,7 +1215,12 @@
         link.closest('li, [role="listitem"], [data-testid*="item" i], [data-test*="item" i]') ||
         link.parentElement ||
         link;
-      if (rowHasGreenTick(link) || rowHasGreenTick(row)) {
+      const outerWrapper =
+        link.parentElement?.parentElement &&
+        link.parentElement.parentElement.querySelectorAll('a[href*="/learn/"]').length <= 1
+          ? link.parentElement.parentElement
+          : null;
+      if (rowHasGreenTick(link) || rowHasGreenTick(row) || rowHasGreenTick(outerWrapper)) {
         return true;
       }
     }
@@ -1411,8 +1435,29 @@
   async function waitForMarkCompleteConfirmation(courseContext, timeoutMs = 15000) {
     const deadline = Date.now() + timeoutMs;
     let lastApiCheckAt = 0;
+    let clickedDialog = false;
     while (Date.now() < deadline) {
       await sleep(600);
+
+      const dialog = document.querySelector('[role="dialog"]');
+      if (dialog) {
+        checkHonorCodeBoxes();
+        await sleep(200);
+        const confirmBtn = Array.from(dialog.querySelectorAll('button, a[role="button"]')).find(
+          (b) =>
+            isVisible(b) &&
+            /^(mark\s*(as\s*)?complete|complete|confirm|yes|agree|continue|ok)$/i.test(
+              normalizeText(b.innerText)
+            )
+        );
+        if (confirmBtn && !confirmBtn.disabled && !clickedDialog) {
+          clickedDialog = true;
+          clickElement(confirmBtn);
+          await sleep(1000);
+          continue;
+        }
+      }
+
       if (hasSidebarGreenTickForItem(courseContext?.itemId) || isPageAlreadyCompleted()) {
         return true;
       }
@@ -1605,6 +1650,59 @@
     }
   }
 
+  async function completeMarkCompleteFlow(markBtn, resolvedCtx) {
+    root.banner?.show('Full Course Mode: Marking practical/lab item complete...', 'info');
+    checkHonorCodeBoxes();
+    await sleep(200);
+    clickElement(markBtn);
+
+    let confirmed = await waitForMarkCompleteConfirmation(resolvedCtx, 10000);
+    if (confirmed) {
+      return { status: 'passed', questionsCount: 0, warning: 'Marked complete & green tick verified.' };
+    }
+
+    // Some ungraded labs require clicking "Launch lab" before "Mark as complete" commits
+    const launchBtn = Array.from((getMainScope() || document).querySelectorAll('button, a, [role="button"]')).find(
+      (el) =>
+        isVisible(el) &&
+        !isIgnoredHelperInput(el) &&
+        /^(launch|open)\s*(lab|app|tool|workspace|notebook)$/i.test(normalizeText(el.innerText))
+    );
+    if (launchBtn) {
+      root.banner?.show('Full Course Mode: Launching lab & re-marking complete...', 'info');
+      clickElement(launchBtn);
+      await sleep(2200);
+      const retryMarkBtn = findMarkCompleteButton();
+      if (retryMarkBtn) {
+        clickElement(retryMarkBtn);
+      }
+      confirmed = await waitForMarkCompleteConfirmation(resolvedCtx, 8000);
+      if (confirmed) {
+        return { status: 'passed', questionsCount: 0, warning: 'Launched & green tick verified.' };
+      }
+    }
+
+    const apiRes = await root.api.markCurrentItemCompleted();
+    if (apiRes?.success) {
+      confirmed = await waitForMarkCompleteConfirmation(resolvedCtx, 6000);
+      if (confirmed) {
+        return { status: 'passed', questionsCount: 0, warning: 'Marked complete & green tick verified.' };
+      }
+      // Ask orchestrator to reload the page once so Coursera updates the sidebar green tick cleanly
+      return {
+        status: 'verify_reload',
+        questionsCount: 0,
+        warning: 'Verifying green tick after page refresh...',
+      };
+    }
+
+    return {
+      status: 'filled',
+      questionsCount: 0,
+      warning: 'Mark as complete did not show green tick yet.',
+    };
+  }
+
   async function processQuizForFullCourse({ autoSubmit = true, courseContext } = {}) {
     root.banner?.show('Full Course Mode: Loading assessment / practical item...', 'info');
     const instructionsBeforeTab = extractPageInstructions();
@@ -1623,19 +1721,7 @@
     let ready = await waitForQuestionsOrCover(12000);
 
     if (ready.state === 'mark_complete' && ready.btn) {
-      root.banner?.show('Full Course Mode: Marking practical/lab item complete...', 'info');
-      clickElement(ready.btn);
-      let confirmed = await waitForMarkCompleteConfirmation(resolvedCtx, 15000);
-      if (!confirmed) {
-        const apiRes = await root.api.markCurrentItemCompleted();
-        if (apiRes?.success) {
-          confirmed = await waitForMarkCompleteConfirmation(resolvedCtx, 8000);
-        }
-      }
-      if (confirmed) {
-        return { status: 'passed', questionsCount: 0, warning: 'Marked complete & green tick verified.' };
-      }
-      return { status: 'filled', questionsCount: 0, warning: 'Mark as complete did not show green tick yet.' };
+      return completeMarkCompleteFlow(ready.btn, resolvedCtx);
     }
 
     if (ready.state === 'cover' && ready.startBtn) {
@@ -1656,18 +1742,7 @@
     }
 
     if (ready.state === 'mark_complete' && ready.btn) {
-      clickElement(ready.btn);
-      let confirmed = await waitForMarkCompleteConfirmation(resolvedCtx, 15000);
-      if (!confirmed) {
-        const apiRes = await root.api.markCurrentItemCompleted();
-        if (apiRes?.success) {
-          confirmed = await waitForMarkCompleteConfirmation(resolvedCtx, 8000);
-        }
-      }
-      if (confirmed) {
-        return { status: 'passed', questionsCount: 0, warning: 'Marked complete & green tick verified.' };
-      }
-      return { status: 'filled', questionsCount: 0, warning: 'Mark as complete did not show green tick yet.' };
+      return completeMarkCompleteFlow(ready.btn, resolvedCtx);
     }
 
     if (ready.state === 'manual_lab' || ready.state === 'none') {
@@ -1699,19 +1774,30 @@
             await sleep(2500);
             const postMarkBtn = findMarkCompleteButton();
             if (postMarkBtn) {
-              clickElement(postMarkBtn);
-              if (await waitForMarkCompleteConfirmation(ctx, 12000)) {
-                return { status: 'passed', questionsCount: 0, warning: 'Launched & green tick verified.' };
-              }
+              return completeMarkCompleteFlow(postMarkBtn, ctx);
             }
             if (await waitForMarkCompleteConfirmation(ctx, 5000)) {
               return { status: 'passed', questionsCount: 0, warning: 'Lab completed on launch.' };
             }
             const retryApi = await root.api.markCurrentItemCompleted();
-            if (retryApi?.success && (await waitForMarkCompleteConfirmation(ctx, 8000))) {
-              return { status: 'passed', questionsCount: 0, warning: 'Launched & verified via API.' };
+            if (retryApi?.success) {
+              if (await waitForMarkCompleteConfirmation(ctx, 6000)) {
+                return { status: 'passed', questionsCount: 0, warning: 'Launched & verified via API.' };
+              }
+              return {
+                status: 'verify_reload',
+                questionsCount: 0,
+                warning: 'Verifying green tick after lab launch & refresh...',
+              };
             }
           }
+        }
+        if (apiRes?.success) {
+          return {
+            status: 'verify_reload',
+            questionsCount: 0,
+            warning: 'Verifying green tick after refresh...',
+          };
         }
       }
       if (ready.state === 'manual_lab') {
@@ -1808,5 +1894,6 @@
     solveCurrentQuiz,
     processQuizForFullCourse,
     getCompletedIdsFromDom,
+    isItemConfirmedCompletedOrPassed,
   };
 })();

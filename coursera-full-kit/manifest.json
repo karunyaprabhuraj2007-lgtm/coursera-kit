@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Coursera Full Kit",
-  "version": "1.7.7",
+  "version": "1.7.8",
   "description": "All-in-one Coursera course completion toolkit: skip lectures & readings, bulk-complete entire courses, inspect syllabus items, and solve quizzes with AI.",
   "icons": {
     "16": "icons/icon16.png",

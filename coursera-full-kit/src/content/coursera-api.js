@@ -334,6 +334,7 @@
   }
 
   async function markWidgetCompleted(userId, courseId, courseSlug, itemId) {
+    let anyOk = false;
     const putVariants = [
       `${BASE}/api/opencourse.v1/user/${userId}/course/${courseId}/item/${itemId}/progressState`,
       `${BASE}/api/opencourse.v1/user/${userId}/course/${courseSlug}/item/${itemId}/progressState`,
@@ -344,12 +345,19 @@
           method: 'PUT',
           body: JSON.stringify({ progressState: 'COMPLETED' }),
         });
-        if (res.ok) return { success: true };
+        if (res.ok) {
+          anyOk = true;
+          break;
+        }
       } catch (_) {
         // Try fallback
       }
     }
-    return markSupplementCompleted(userId, courseId, itemId);
+    const suppRes = await markSupplementCompleted(userId, courseId, itemId);
+    if (anyOk || suppRes?.success) {
+      return { success: true };
+    }
+    return suppRes;
   }
 
   async function fetchCourseMaterials(courseSlug) {

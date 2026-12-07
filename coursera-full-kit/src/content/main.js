@@ -302,6 +302,15 @@
       return true;
     }
 
+    if (message.action === 'checkCurrentItemCompleted') {
+      const context = root.api?.getCourseContext();
+      root.quiz
+        ?.isItemConfirmedCompletedOrPassed(context)
+        .then((res) => sendResponse({ completed: Boolean(res?.completed || res?.passed), source: res?.source }))
+        .catch(() => sendResponse({ completed: false }));
+      return true;
+    }
+
     if (message.action === 'applyRawJsonAnswers') {
       root.quiz
         .applyRawJsonAnswers(message.rawJson, { autoSubmit: Boolean(message.autoSubmit) })
