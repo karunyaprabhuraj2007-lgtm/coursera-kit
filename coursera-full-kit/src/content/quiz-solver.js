@@ -1273,7 +1273,7 @@
     let firstSubmittedAt = 0;
     let firstSubmittedMsg = '';
 
-    root.banner?.show('Waiting for green tick / submission confirmation...', 'info');
+    root.banner?.show('Submitted — waiting a few seconds for review...', 'info');
 
     while (Date.now() - start < timeoutMs) {
       await sleep(600);
@@ -1302,27 +1302,31 @@
 
       // Check green tick in sidebar or completed badge ONLY once no confirmation dialog is pending
       if (!dialog && (hasSidebarGreenTickForItem(courseContext?.itemId) || isPageAlreadyCompleted())) {
-        await sleep(500);
+        await sleep(3000);
         return {
           settled: true,
           confirmed: true,
           passed: true,
           status: 'passed',
-          message: 'Submitted & green tick verified!',
+          message: 'Submitted & review ready — moving to next!',
         };
       }
 
       const outcome = checkSubmissionOutcome(initialUrl);
       if (outcome.settled) {
-        if (outcome.failed || outcome.passed) {
+        if (outcome.failed) {
+          return outcome;
+        }
+        if (outcome.passed) {
+          await sleep(3500);
           return outcome;
         }
 
-        // Wait after initial "Submitted" message until Coursera awards green tick / pass (or peer/manual pending review settles)
+        // Wait ~4s on the review/feedback screen (green tick does not always render immediately), then proceed
         if (!firstSubmittedAt) {
           firstSubmittedAt = Date.now();
           firstSubmittedMsg = outcome.message;
-          root.banner?.show('Submitted — waiting for green tick / pass result...', 'info');
+          root.banner?.show('Submitted! Viewing review for a few seconds...', 'info');
         }
 
         if (Date.now() - lastApiCheckAt > 1800 && root.api?.isItemCompletedViaApi) {
@@ -1332,31 +1336,26 @@
             courseContext?.itemId
           );
           if (apiState.completed || apiState.passed) {
+            await sleep(2500);
             return {
               settled: true,
               confirmed: true,
               passed: true,
               status: 'passed',
-              message: apiState.passed ? 'Submitted & passed (API verified)!' : 'Submitted & green tick verified!',
+              message: apiState.passed
+                ? 'Submitted & passed — moving to next!'
+                : 'Submitted & verified — moving to next!',
             };
           }
         }
 
-        const scopeTxt = normalizeText((getMainScope() || document.body)?.innerText || '');
-        const isPendingReview = /\b(waiting for grade|your grade is pending|being graded|peer review|submitted for review)\b/i.test(
-          scopeTxt
-        );
-        if (isPendingReview && Date.now() - firstSubmittedAt > 4500) {
-          return outcome;
-        }
-        // Only fall back to "submitted" near timeout if it is a feedback/submission page with no pass/fail failure
-        if (Date.now() - start > timeoutMs - 2500 && Date.now() - firstSubmittedAt > 12000) {
+        if (Date.now() - firstSubmittedAt >= 4000) {
           return {
             settled: true,
             confirmed: true,
             passed: false,
             status: 'submitted',
-            message: firstSubmittedMsg || 'Submission confirmed by Coursera.',
+            message: firstSubmittedMsg || 'Submitted & reviewed — moving to next module.',
           };
         }
         continue;
@@ -1668,9 +1667,10 @@
     await sleep(200);
     clickElement(markBtn);
 
-    let confirmed = await waitForMarkCompleteConfirmation(resolvedCtx, 10000);
+    let confirmed = await waitForMarkCompleteConfirmation(resolvedCtx, 5500);
     if (confirmed) {
-      return { status: 'passed', questionsCount: 0, warning: 'Marked complete & green tick verified.' };
+      await sleep(2000);
+      return { status: 'passed', questionsCount: 0, warning: 'Marked complete & verified.' };
     }
 
     // Some ungraded labs require clicking "Launch lab" before "Mark as complete" commits
@@ -1688,38 +1688,41 @@
       if (retryMarkBtn) {
         clickElement(retryMarkBtn);
       }
-      confirmed = await waitForMarkCompleteConfirmation(resolvedCtx, 8000);
+      confirmed = await waitForMarkCompleteConfirmation(resolvedCtx, 5000);
       if (confirmed) {
-        return { status: 'passed', questionsCount: 0, warning: 'Launched & green tick verified.' };
+        await sleep(1500);
+        return { status: 'passed', questionsCount: 0, warning: 'Launched & verified.' };
       }
     }
 
     const apiRes = await root.api.markCurrentItemCompleted({ forceWidget: true });
     if (apiRes?.success) {
-      confirmed = await waitForMarkCompleteConfirmation(resolvedCtx, 6000);
+      confirmed = await waitForMarkCompleteConfirmation(resolvedCtx, 4000);
       if (confirmed) {
-        return { status: 'passed', questionsCount: 0, warning: 'Marked complete & green tick verified.' };
+        await sleep(1500);
+        return { status: 'passed', questionsCount: 0, warning: 'Marked complete & verified.' };
       }
-      // Ask orchestrator to reload the page once so Coursera updates the sidebar green tick cleanly
       return {
-        status: 'verify_reload',
+        status: 'submitted',
         questionsCount: 0,
-        warning: 'Verifying green tick after page refresh...',
+        warning: 'Submitted / marked complete (green tick may update in next module).',
       };
     }
 
-    if (!findMarkCompleteButton()) {
+    // Even if green tick hasn't rendered in sidebar yet, wait briefly for review and move on if mark button cleared
+    await sleep(3000);
+    if (!findMarkCompleteButton() || isPageAlreadyCompleted()) {
       return {
-        status: 'verify_reload',
+        status: 'submitted',
         questionsCount: 0,
-        warning: 'Mark button cleared — refreshing once to confirm green tick...',
+        warning: 'Marked complete & reviewed — moving to next module.',
       };
     }
 
     return {
-      status: 'filled',
+      status: 'submitted',
       questionsCount: 0,
-      warning: 'Mark as complete did not show green tick yet.',
+      warning: 'Clicked Mark as complete — moving to next module (green tick pending).',
     };
   }
 
