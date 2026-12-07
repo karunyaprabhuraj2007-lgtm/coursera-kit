@@ -7,6 +7,7 @@
   const root = (window.CourseraFullKit = window.CourseraFullKit || {});
   const BASE = 'https://www.coursera.org';
   const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+  let progressStateUnsupported = false;
 
   const sessionCapture = {
     userId: null,
@@ -335,22 +336,28 @@
 
   async function markWidgetCompleted(userId, courseId, courseSlug, itemId) {
     let anyOk = false;
-    const putVariants = [
-      `${BASE}/api/opencourse.v1/user/${userId}/course/${courseId}/item/${itemId}/progressState`,
-      `${BASE}/api/opencourse.v1/user/${userId}/course/${courseSlug}/item/${itemId}/progressState`,
-    ];
-    for (const url of putVariants) {
-      try {
-        const res = await courseraFetch(url, {
-          method: 'PUT',
-          body: JSON.stringify({ progressState: 'COMPLETED' }),
-        });
-        if (res.ok) {
-          anyOk = true;
-          break;
+    if (!progressStateUnsupported) {
+      const putVariants = [
+        `${BASE}/api/opencourse.v1/user/${userId}/course/${courseId}/item/${itemId}/progressState`,
+        `${BASE}/api/opencourse.v1/user/${userId}/course/${courseSlug}/item/${itemId}/progressState`,
+      ];
+      for (const url of putVariants) {
+        try {
+          const res = await courseraFetch(url, {
+            method: 'PUT',
+            body: JSON.stringify({ progressState: 'COMPLETED' }),
+          });
+          if (res.ok) {
+            anyOk = true;
+            break;
+          }
+          if (res.status === 404) {
+            progressStateUnsupported = true;
+            break;
+          }
+        } catch (_) {
+          // Try fallback
         }
-      } catch (_) {
-        // Try fallback
       }
     }
     const suppRes = await markSupplementCompleted(userId, courseId, itemId);
@@ -781,27 +788,6 @@
       }
     } catch (_) {
       // Fall through to item-level endpoint
-    }
-
-    // 2. Fallback: Check opencourse.v1 item progressState directly
-    const itemUrls = [
-      `${BASE}/api/opencourse.v1/user/${userId}/course/${courseId}/item/${itemId}/progressState`,
-      `${BASE}/api/opencourse.v1/user/${userId}/course/${courseSlug}/item/${itemId}/progressState`,
-    ];
-    for (const url of itemUrls) {
-      try {
-        const res = await courseraFetch(url);
-        if (!res.ok) continue;
-        const data = await res.json().catch(() => null);
-        const stateStr = String(
-          data?.progressState || data?.elements?.[0]?.progressState || ''
-        ).toUpperCase();
-        if (stateStr === 'COMPLETED') {
-          return { completed: true, passed: false, source: 'progressState' };
-        }
-      } catch (_) {
-        // Ignore single-endpoint failures
-      }
     }
 
     return { completed: false, passed: false };
