@@ -328,6 +328,7 @@ async function loadContext() {
 async function startOrchestrator({ quizzesOnly = false } = {}) {
   hideAlert();
   const autoSubmit = document.getElementById('chk-auto-submit').checked;
+  const continueOnBlock = document.getElementById('chk-continue-on-block').checked;
   const courseInput = document.getElementById('input-course-url').value.trim();
 
   const triggerBtnId = quizzesOnly ? 'btn-quizzes-only' : 'btn-full-course';
@@ -347,7 +348,14 @@ async function startOrchestrator({ quizzesOnly = false } = {}) {
 
     setLoading(triggerBtnId, true, 'Starting...');
     chrome.runtime.sendMessage(
-      { action: 'startFullCourseMode', tabId: targetTabId, courseInput, autoSubmit, quizzesOnly },
+      {
+        action: 'startFullCourseMode',
+        tabId: targetTabId,
+        courseInput,
+        autoSubmit,
+        quizzesOnly,
+        continueOnBlock,
+      },
       (res) => {
         if (quizzesOnly) setLoading(triggerBtnId, false, defaultLabel);
         if (chrome.runtime.lastError || !res?.success) {

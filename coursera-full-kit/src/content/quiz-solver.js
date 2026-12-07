@@ -688,8 +688,22 @@
     return null;
   }
 
+  function getOpenDialog() {
+    const dialogs = Array.from(
+      document.querySelectorAll('[role="dialog"], [aria-modal="true"]')
+    );
+    return (
+      dialogs.find(
+        (d) =>
+          !d.closest('#cfk-nokey-overlay') &&
+          d.id !== 'cfk-nokey-overlay' &&
+          isElementShown(d)
+      ) || null
+    );
+  }
+
   async function handlePreStartDialog() {
-    const dialog = document.querySelector('[role="dialog"]');
+    const dialog = getOpenDialog();
     if (!dialog) return false;
     checkHonorCodeBoxes();
     await sleep(250);
@@ -1143,7 +1157,7 @@
     const scope = getMainScope() || document.body;
     const scopeText = normalizeText(scope?.innerText || '');
     const href = window.location.href;
-    const dialog = document.querySelector('[role="dialog"]');
+    const dialog = getOpenDialog();
     const activeSubmit = findSubmitButton(scope) || findSubmitButton(document);
     const activeSubmitDisabled = Boolean(
       activeSubmit && (activeSubmit.disabled || activeSubmit.getAttribute('aria-disabled') === 'true')
@@ -1421,7 +1435,7 @@
       await sleep(600);
 
       // Handle any confirmation modal or Honor Code dialog that opened after Submit
-      const dialog = document.querySelector('[role="dialog"]');
+      const dialog = getOpenDialog();
       if (dialog) {
         checkHonorCodeBoxes();
         await sleep(250);
@@ -1597,7 +1611,7 @@
     while (Date.now() < deadline) {
       await sleep(600);
 
-      const dialog = document.querySelector('[role="dialog"]');
+      const dialog = getOpenDialog();
       if (dialog) {
         checkHonorCodeBoxes();
         await sleep(200);
@@ -1657,20 +1671,26 @@
     clickElement(submitBtn);
     await sleep(850);
 
-    // Tap 2: Double-tap Submit / confirmation CTA (Coursera often needs a second tap after Preview, Honor Code, or modal confirm)
-    checkHonorCodeBoxes();
-    await sleep(250);
-    const activeDialog = document.querySelector('[role="dialog"]');
-    const secondBtn = activeDialog
-      ? findSubmitButton(activeDialog) ||
-        Array.from(activeDialog.querySelectorAll('button, a[role="button"]')).find(
-          (b) =>
-            isVisible(b) &&
-            /^(yes,?\s*submit|submit|confirm|agree|continue|ok)$/i.test(
-              normalizeText(b.innerText)
-            )
-        )
-      : findSubmitButton(getMainScope()) || findSubmitButton(document);
+    // Tap 2: Wait briefly for confirmation modal / Honor Code checkbox activation, then tap Submit/Confirm again
+    let secondBtn = null;
+    const tap2Deadline = Date.now() + 2400;
+    while (Date.now() < tap2Deadline) {
+      checkHonorCodeBoxes();
+      await sleep(300);
+      const activeDialog = getOpenDialog();
+      secondBtn = activeDialog
+        ? findSubmitButton(activeDialog) ||
+          Array.from(activeDialog.querySelectorAll('button, a[role="button"]')).find(
+            (b) =>
+              isVisible(b) &&
+              /^(yes,?\s*submit|submit|confirm|agree|continue|ok)$/i.test(
+                normalizeText(b.innerText)
+              )
+          )
+        : findSubmitButton(getMainScope()) || findSubmitButton(document);
+      if (secondBtn && !secondBtn.disabled) break;
+      if (!activeDialog && Date.now() > tap2Deadline - 1200) break;
+    }
 
     if (secondBtn && !secondBtn.disabled) {
       clickElement(secondBtn);

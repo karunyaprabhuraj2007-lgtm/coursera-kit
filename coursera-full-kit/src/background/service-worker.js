@@ -194,7 +194,13 @@ function createTab(url) {
   });
 }
 
-async function runFullCourseMode({ tabId, courseInput, autoSubmit = true, quizzesOnly = false }) {
+async function runFullCourseMode({
+  tabId,
+  courseInput,
+  autoSubmit = true,
+  quizzesOnly = false,
+  continueOnBlock = true,
+}) {
   if (fullCourseState.running) {
     throw new Error('Full Course Mode is already running.');
   }
@@ -536,6 +542,19 @@ async function runFullCourseMode({ tabId, courseInput, autoSubmit = true, quizze
         outcome.status === 'skipped';
 
       if (!isConfirmedDone) {
+        if (continueOnBlock) {
+          await updateFullCourseState({
+            message: `Skipped blocked item ${i + 1}/${quizzes.length} ("${quiz.name}") — continuing to next...`,
+          });
+          await sendTabMessage(activeTabId, {
+            action: 'showBanner',
+            text: `Could not auto-submit "${quiz.name}" — continuing to next item.`,
+            type: 'warning',
+            autoHideMs: 4500,
+          }).catch(() => {});
+          await sleep(1600);
+          continue;
+        }
         const pauseMsg = `Paused at ${i + 1}/${quizzes.length} ("${quiz.name}"): ${
           outcome.reason || 'Assignment not yet passed or submitted.'
         }`;
@@ -1442,6 +1461,7 @@ chrome.runtime.onMessage.addListener((request, _sender, sendResponse) => {
       courseInput: request.courseInput,
       autoSubmit: request.autoSubmit !== false,
       quizzesOnly: Boolean(request.quizzesOnly),
+      continueOnBlock: request.continueOnBlock !== false,
     }).catch((err) => {
       updateFullCourseState({
         running: false,
