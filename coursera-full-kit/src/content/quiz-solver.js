@@ -1332,6 +1332,30 @@
     return false;
   }
 
+  function findTightItemRow(link) {
+    if (!link) return null;
+    const itemHrefRe = /\/learn\/[^/]+\/(?!home(?:\/|$|\?|#))[^/]+\/([^/?#]+)/;
+    const countDistinctItems = (el) => {
+      const ids = new Set();
+      for (const a of el.querySelectorAll('a[href*="/learn/"]')) {
+        const m = (a.getAttribute('href') || '').match(itemHrefRe);
+        if (m?.[1]) ids.add(m[1]);
+        if (ids.size > 1) return ids.size;
+      }
+      return ids.size;
+    };
+
+    let best = link;
+    let cur = link.parentElement;
+    for (let depth = 0; depth < 4 && cur && cur !== document.body; depth += 1) {
+      if (countDistinctItems(cur) > 1) break;
+      best = cur;
+      if (cur.matches('li, tr, [role="listitem"], [role="row"]')) break;
+      cur = cur.parentElement;
+    }
+    return best;
+  }
+
   function getCompletedIdsFromDom() {
     const completed = new Set();
     const links = document.querySelectorAll('a[href*="/learn/"]');
@@ -1340,12 +1364,7 @@
       const match = href.match(/\/learn\/[^/]+\/(?!home(?:\/|$|\?|#))[^/]+\/([^/?#]+)/);
       if (!match?.[1]) continue;
       const itemId = match[1];
-      const row =
-        link.closest(
-          'li, tr, [role="listitem"], [role="row"], [data-testid*="item" i], [data-test*="item" i]'
-        ) ||
-        link.parentElement ||
-        link;
+      const row = findTightItemRow(link);
       if (rowHasGreenTick(link) || rowHasGreenTick(row)) {
         completed.add(itemId);
       }
@@ -1378,16 +1397,8 @@
     }
 
     for (const link of links) {
-      const row =
-        link.closest('li, [role="listitem"], [data-testid*="item" i], [data-test*="item" i]') ||
-        link.parentElement ||
-        link;
-      const outerWrapper =
-        link.parentElement?.parentElement &&
-        link.parentElement.parentElement.querySelectorAll('a[href*="/learn/"]').length <= 1
-          ? link.parentElement.parentElement
-          : null;
-      if (rowHasGreenTick(link) || rowHasGreenTick(row) || rowHasGreenTick(outerWrapper)) {
+      const row = findTightItemRow(link);
+      if (rowHasGreenTick(link) || rowHasGreenTick(row)) {
         return true;
       }
     }
@@ -1946,6 +1957,14 @@
     }
 
     if (ready.state === 'manual_lab' || ready.state === 'none') {
+      // Scroll main content down once in case "Mark as complete" is below instructions
+      window.scrollTo(0, document.body.scrollHeight);
+      await sleep(700);
+      const scrolledMarkBtn = findMarkCompleteButton();
+      if (scrolledMarkBtn) {
+        return completeMarkCompleteFlow(scrolledMarkBtn, resolvedCtx);
+      }
+
       const doneCheck = await isItemConfirmedCompletedOrPassed(resolvedCtx);
       if (doneCheck.completed || doneCheck.passed) {
         return { status: 'passed', questionsCount: 0, warning: 'Already completed (green tick verified).' };
@@ -1953,60 +1972,75 @@
 
       const ctx = resolvedCtx || root.api?.getCourseContext();
       if (ctx?.itemType && /lab|widget|plugin|discussion|supplement/i.test(ctx.itemType)) {
-        const apiRes = await root.api.markCurrentItemCompleted();
-        if (apiRes?.success && (await waitForMarkCompleteConfirmation(ctx, 8000))) {
-          return { status: 'passed', questionsCount: 0, warning: 'Lab/widget marked complete & verified.' };
-        }
+        // On ungradedLab / lab / plugin pages, click Launch lab, handle dialog, mark complete, and call API
+        const launchBtn = Array.from((getMainScope() || document).querySelectorAll('button, a, [role="button"]')).find(
+          (el) => {
+            if (!isVisible(el) || isIgnoredHelperInput(el)) return false;
+            return /^(launch|open)\s*(lab|app|tool|workspace|notebook)$/i.test(
+              normalizeText(el.innerText)
+            );
+          }
+        );
 
-        // On ungradedLab pages, click "Launch lab" once and re-check completion
-        if (/ungradedlab|lab/i.test(ctx.itemType)) {
-          const launchBtn = Array.from((getMainScope() || document).querySelectorAll('button, a, [role="button"]')).find(
-            (el) => {
-              if (!isVisible(el) || isIgnoredHelperInput(el)) return false;
-              return /^(launch|open)\s*(lab|app|tool|workspace|notebook)$/i.test(
-                normalizeText(el.innerText)
-              );
-            }
-          );
-          if (launchBtn) {
-            root.banner?.show('Full Course Mode: Launching ungraded lab...', 'info');
-            clickElement(launchBtn);
-            await sleep(2500);
+        let clickedLaunch = false;
+        if (launchBtn) {
+          clickedLaunch = true;
+          root.banner?.show('Full Course Mode: Launching lab & completing item...', 'info');
+          clickElement(launchBtn);
+          await sleep(1600);
+          await handlePreStartDialog();
+          checkHonorCodeBoxes();
+
+          const postLaunchDeadline = Date.now() + 6000;
+          while (Date.now() < postLaunchDeadline) {
             const postMarkBtn = findMarkCompleteButton();
             if (postMarkBtn) {
               return completeMarkCompleteFlow(postMarkBtn, ctx);
             }
-            if (await waitForMarkCompleteConfirmation(ctx, 5000)) {
+            const quickDone = await isItemConfirmedCompletedOrPassed(ctx);
+            if (quickDone.completed || quickDone.passed) {
               return { status: 'passed', questionsCount: 0, warning: 'Lab completed on launch.' };
             }
-            const retryApi = await root.api.markCurrentItemCompleted();
-            if (retryApi?.success) {
-              if (await waitForMarkCompleteConfirmation(ctx, 6000)) {
-                return { status: 'passed', questionsCount: 0, warning: 'Launched & verified via API.' };
-              }
-              return {
-                status: 'verify_reload',
-                questionsCount: 0,
-                warning: 'Verifying green tick after lab launch & refresh...',
-              };
+            if (scrapeAssessment().length > 0) {
+              ready = { state: 'questions', count: scrapeAssessment().length };
+              break;
             }
+            await sleep(600);
           }
         }
-        if (apiRes?.success) {
-          return {
-            status: 'verify_reload',
-            questionsCount: 0,
-            warning: 'Verifying green tick after refresh...',
-          };
+
+        if (ready.state !== 'questions') {
+          const apiRes = await root.api.markCurrentItemCompleted({ forceWidget: true });
+          if (apiRes?.success) {
+            if (await waitForMarkCompleteConfirmation(ctx, 6000)) {
+              return { status: 'passed', questionsCount: 0, warning: 'Lab/widget marked complete & verified.' };
+            }
+            return {
+              status: 'verify_reload',
+              questionsCount: 0,
+              warning: 'Verifying lab completion after refresh...',
+            };
+          }
+          if (clickedLaunch) {
+            await sleep(2500);
+            return {
+              status: 'submitted',
+              questionsCount: 0,
+              warning: 'Launched lab workspace — moving to next module.',
+            };
+          }
         }
       }
-      if (ready.state === 'manual_lab') {
+      if (ready.state === 'questions') {
+        // Continue below into quiz solver
+      } else if (ready.state === 'manual_lab') {
         return { status: 'skipped', reason: ready.reason };
+      } else {
+        return {
+          status: 'skipped',
+          reason: 'No solvable fields found (locked, already passed, or external lab).',
+        };
       }
-      return {
-        status: 'skipped',
-        reason: 'No solvable fields found (locked, already passed, or external lab).',
-      };
     }
 
     if (ready.state !== 'questions') {
