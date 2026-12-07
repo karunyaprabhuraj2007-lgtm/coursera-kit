@@ -1018,7 +1018,9 @@
 
     // 3. Explicit pass or completed badge
     const passedBadge = Boolean(
-      scope?.querySelector('[data-testid*="pass" i]:not([data-testid*="not-pass" i])')
+      scope?.querySelector(
+        '[data-testid="completed-badge"], [data-testid="passed-badge"], [data-testid="pass-badge"]'
+      )
     );
     const passedMatch = scopeText.match(
       /\b(you passed|congratulations!?\s*you passed|assignment passed|quiz passed)\b/i
@@ -1093,10 +1095,26 @@
   function rowHasGreenTick(row) {
     if (!row) return false;
 
-    const semanticTick = row.querySelector(
-      '[data-testid*="completed" i], [data-testid*="complete" i], [data-testid*="pass" i]:not([data-testid*="not-pass" i]), [data-testid*="check" i], [aria-label*="completed" i], [aria-label*="passed" i]'
+    const exactBadges = Array.from(
+      row.querySelectorAll(
+        '[data-testid="completed-badge"], [data-testid="completed-icon"], [data-testid="passed-badge"], [aria-label]'
+      )
     );
-    if (semanticTick && isVisible(semanticTick)) return true;
+    for (const el of exactBadges) {
+      if (!isVisible(el)) continue;
+      const tid = (el.getAttribute('data-testid') || '').toLowerCase();
+      if (tid === 'completed-badge' || tid === 'completed-icon' || tid === 'passed-badge') {
+        return true;
+      }
+      const aria = normalizeText(el.getAttribute('aria-label') || '');
+      if (
+        aria &&
+        !/\b(not|un|in)complete|not\s*passed|failed|incomplete\b/i.test(aria) &&
+        /^\s*(completed|passed|item completed|item passed)\b/i.test(aria)
+      ) {
+        return true;
+      }
+    }
 
     const svgs = Array.from(row.querySelectorAll('svg'));
     for (const svg of svgs) {
@@ -1104,7 +1122,13 @@
       const aria = normalizeText(
         svg.getAttribute('aria-label') || svg.querySelector('title')?.textContent || ''
       );
-      if (/\b(completed|passed|done|check)\b/i.test(aria)) return true;
+      if (
+        aria &&
+        !/\b(not|un|in)complete|not\s*passed|incomplete\b/i.test(aria) &&
+        /^\s*(completed|passed|done)\b/i.test(aria)
+      ) {
+        return true;
+      }
 
       const targets = [svg, ...Array.from(svg.querySelectorAll('path, circle, polygon, polyline'))];
       for (const node of targets) {
@@ -1235,20 +1259,20 @@
         if (confirmBtn && !confirmBtn.disabled && !clickedConfirm) {
           clickedConfirm = true;
           confirmBtn.click();
-          await sleep(1000);
+          await sleep(1200);
           continue;
         }
       }
 
-      // Check green tick in sidebar or completed badge immediately
-      if (hasSidebarGreenTickForItem(courseContext?.itemId) || isPageAlreadyCompleted()) {
+      // Check green tick in sidebar or completed badge ONLY once no confirmation dialog is pending
+      if (!dialog && (hasSidebarGreenTickForItem(courseContext?.itemId) || isPageAlreadyCompleted())) {
         await sleep(500);
         return {
           settled: true,
           confirmed: true,
           passed: true,
           status: 'passed',
-          message: 'Completed & green tick verified!',
+          message: 'Submitted & green tick verified!',
         };
       }
 
@@ -1258,14 +1282,14 @@
           return outcome;
         }
 
-        // Wait up to 8s after initial "Submitted" message so grading / green tick can appear
+        // Wait after initial "Submitted" message until Coursera awards green tick / pass (or peer/manual pending review settles)
         if (!firstSubmittedAt) {
           firstSubmittedAt = Date.now();
           firstSubmittedMsg = outcome.message;
-          root.banner?.show('Submitted — checking for pass / green tick...', 'info');
+          root.banner?.show('Submitted — waiting for green tick / pass result...', 'info');
         }
 
-        if (Date.now() - lastApiCheckAt > 2000 && root.api?.isItemCompletedViaApi) {
+        if (Date.now() - lastApiCheckAt > 1800 && root.api?.isItemCompletedViaApi) {
           lastApiCheckAt = Date.now();
           const apiState = await root.api.isItemCompletedViaApi(
             courseContext?.courseSlug,
@@ -1277,19 +1301,20 @@
               confirmed: true,
               passed: true,
               status: 'passed',
-              message: apiState.passed ? 'Passed & verified via API!' : 'Completed & verified via API!',
+              message: apiState.passed ? 'Submitted & passed (API verified)!' : 'Submitted & green tick verified!',
             };
           }
         }
 
         const scopeTxt = normalizeText((getMainScope() || document.body)?.innerText || '');
-        const isPendingReview = /\b(waiting for grade|your grade is pending|being graded|peer review)\b/i.test(
+        const isPendingReview = /\b(waiting for grade|your grade is pending|being graded|peer review|submitted for review)\b/i.test(
           scopeTxt
         );
-        if (isPendingReview && Date.now() - firstSubmittedAt > 3000) {
+        if (isPendingReview && Date.now() - firstSubmittedAt > 4500) {
           return outcome;
         }
-        if (Date.now() - firstSubmittedAt > 8000) {
+        // Only fall back to "submitted" near timeout if it is a feedback/submission page with no pass/fail failure
+        if (Date.now() - start > timeoutMs - 2500 && Date.now() - firstSubmittedAt > 12000) {
           return {
             settled: true,
             confirmed: true,
