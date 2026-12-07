@@ -389,6 +389,26 @@
     el.dispatchEvent(new Event('change', { bubbles: true }));
   }
 
+  function cleanOptionForCompare(str) {
+    return normalizeText(str)
+      .replace(/[’‘]/g, "'")
+      .replace(/[“”]/g, '"')
+      .replace(/[–—]/g, '-')
+      .replace(/^(?:[a-f0-9][\.\)\:]\s+|\-\s+)/i, '')
+      .trim();
+  }
+
+  function tokenOverlapScore(a, b) {
+    const tokensA = new Set(cleanOptionForCompare(a).split(/[^a-z0-9]+/).filter(Boolean));
+    const tokensB = new Set(cleanOptionForCompare(b).split(/[^a-z0-9]+/).filter(Boolean));
+    if (tokensA.size === 0 || tokensB.size === 0) return 0;
+    let common = 0;
+    for (const t of tokensA) {
+      if (tokensB.has(t)) common += 1;
+    }
+    return common / Math.max(tokensA.size, tokensB.size);
+  }
+
   async function applyAnswersToDOM(correctAnswers, scrapedMeta) {
     if (!Array.isArray(correctAnswers)) return 0;
 
@@ -415,15 +435,42 @@
       if (optionNodes.length > 0) {
         const exactTargets = new Set(answerData.correctOptions.map((s) => String(s).trim()));
         const normalizedTargets = new Set(answerData.correctOptions.map(normalizeText));
+        const cleanedTargets = new Set(answerData.correctOptions.map(cleanOptionForCompare));
 
         let matchedAnyExact = false;
+        let matchedAnyNorm = false;
         optionNodes.forEach((opt) => {
           const textNode =
             opt.querySelector('[data-testid="cml-viewer"]') || opt.querySelector('label') || opt;
-          if (textNode && exactTargets.has(textNode.innerText.trim())) {
-            matchedAnyExact = true;
+          if (!textNode) return;
+          const raw = textNode.innerText.trim();
+          if (exactTargets.has(raw)) matchedAnyExact = true;
+          if (normalizedTargets.has(normalizeText(raw)) || cleanedTargets.has(cleanOptionForCompare(raw))) {
+            matchedAnyNorm = true;
           }
         });
+
+        let selectedInBlock = 0;
+        const selectOptionNode = (opt) => {
+          const inputNode = opt.querySelector('input');
+          const role = opt.getAttribute('role');
+          if (!inputNode && role !== 'radio' && role !== 'checkbox') return false;
+          const isChecked = inputNode
+            ? inputNode.checked
+            : opt.getAttribute('aria-checked') === 'true';
+          if (isChecked) return false;
+          const labelTarget = opt.querySelector('label');
+          const primaryTarget =
+            inputNode && isElementShown(inputNode) ? inputNode : labelTarget || opt;
+          clickElement(primaryTarget);
+          const nowChecked = inputNode
+            ? inputNode.checked
+            : opt.getAttribute('aria-checked') === 'true';
+          if (!nowChecked && labelTarget && primaryTarget !== labelTarget) {
+            labelTarget.click();
+          }
+          return true;
+        };
 
         optionNodes.forEach((opt) => {
           const textNode =
@@ -435,21 +482,56 @@
           const optionText = textNode.innerText.trim();
           const shouldSelect = matchedAnyExact
             ? exactTargets.has(optionText)
-            : normalizedTargets.has(normalizeText(optionText));
+            : matchedAnyNorm
+            ? normalizedTargets.has(normalizeText(optionText)) ||
+              cleanedTargets.has(cleanOptionForCompare(optionText))
+            : false;
 
           const isChecked = inputNode
             ? inputNode.checked
             : opt.getAttribute('aria-checked') === 'true';
           const isCheckbox = inputNode ? inputNode.type === 'checkbox' : role === 'checkbox';
-          const clickTarget = inputNode || opt;
 
-          if (shouldSelect && !isChecked) {
-            clickElement(clickTarget);
-            appliedCount += 1;
-          } else if (!shouldSelect && isChecked && isCheckbox) {
+          if (shouldSelect) {
+            selectedInBlock += 1;
+            if (!isChecked && selectOptionNode(opt)) {
+              appliedCount += 1;
+            }
+          } else if (isChecked && isCheckbox) {
+            const clickTarget = inputNode || opt;
             clickElement(clickTarget);
           }
         });
+
+        // Fuzzy token-overlap fallback if AI slightly reformatted an option string
+        if (selectedInBlock === 0) {
+          for (const targetAns of answerData.correctOptions) {
+            let bestOpt = null;
+            let bestScore = 0;
+            for (const opt of optionNodes) {
+              const textNode =
+                opt.querySelector('[data-testid="cml-viewer"]') || opt.querySelector('label') || opt;
+              if (!textNode) continue;
+              const optClean = cleanOptionForCompare(textNode.innerText);
+              const targetClean = cleanOptionForCompare(targetAns);
+              if (optClean && targetClean && (optClean.includes(targetClean) || targetClean.includes(optClean))) {
+                bestOpt = opt;
+                bestScore = 1;
+                break;
+              }
+              const score = tokenOverlapScore(textNode.innerText, targetAns);
+              if (score > bestScore) {
+                bestScore = score;
+                bestOpt = opt;
+              }
+            }
+            if (bestOpt && bestScore >= 0.4) {
+              if (selectOptionNode(bestOpt)) {
+                appliedCount += 1;
+              }
+            }
+          }
+        }
       } else {
         const textInputNode =
           directField ||
@@ -656,7 +738,7 @@
     const inputs = Array.from(document.querySelectorAll('input[type="checkbox"]'));
     for (const cb of inputs) {
       if (cb.closest('.rc-Option') || cb.closest('#cfk-nokey-overlay')) continue;
-      if (cb.checked) continue;
+      if (cb.checked || cb.getAttribute('aria-checked') === 'true') continue;
 
       const labelText = getCheckboxContextText(cb);
       if (
@@ -665,11 +747,11 @@
         ) ||
         cb.closest('[data-testid*="honor"], [data-testid*="agreement"]')
       ) {
-        cb.scrollIntoView({ block: 'center', behavior: 'instant' });
-        clickElement(cb);
-        if (!cb.checked && cb.closest('label')) {
-          clickElement(cb.closest('label'));
-        }
+        const label = cb.closest('label');
+        const target = isElementShown(cb) ? cb : label || cb;
+        target.scrollIntoView({ block: 'center', behavior: 'instant' });
+        // Click a single element once so controlled React checkboxes never double-toggle off
+        target.click();
         checkedAny = true;
       }
     }
@@ -681,7 +763,7 @@
       const labelText = getCheckboxContextText(rb);
       if (/honor|agree|understand|own work|acknowledge|terms|attest|academic|integrity/.test(labelText)) {
         rb.scrollIntoView({ block: 'center', behavior: 'instant' });
-        clickElement(rb);
+        rb.click();
         checkedAny = true;
       }
     }
@@ -690,6 +772,8 @@
   }
 
   function findSubmitButton(scope = document, { allowPreview = false } = {}) {
+    const nonSubmitWords = /\b(search|filter|cancel|close|feedback|issue|bug|report|comment|reply|reset)\b/i;
+
     const testIdMatches = Array.from(
       scope.querySelectorAll(
         'button[data-testid*="submit" i], input[data-testid*="submit" i], a[data-testid*="submit" i], [role="button"][data-testid*="submit" i], button[type="submit"], input[type="submit"]'
@@ -699,7 +783,7 @@
       if (!isVisible(el) || isIgnoredHelperInput(el)) return false;
       if (el.closest('header, nav, [role="search"], #cfk-nokey-overlay')) return false;
       const txt = normalizeText(el.innerText || el.value || el.getAttribute('aria-label'));
-      return !/search|filter|cancel|close/.test(txt);
+      return !nonSubmitWords.test(txt);
     });
     if (validTestId) return validTestId;
 
@@ -707,12 +791,12 @@
       scope.querySelectorAll('button, input[type="submit"], a[role="button"]')
     );
     const submitPatterns = [
-      /^submit\b/i,
-      /\bsubmit\s*(assignment|quiz|exam|answers|work|for\s*grading|for\s*review|attempt)?$/i,
-      /^save\s*(&|and)\s*submit/i,
-      /^turn\s*in/i,
-      /^review\s*and\s*submit/i,
-      /^yes,\s*submit/i,
+      /^submit$/i,
+      /^submit\s*(assignment|quiz|exam|answers|work|for\s*grading|for\s*review|attempt)$/i,
+      /^save\s*(&|and)\s*submit$/i,
+      /^turn\s*in$/i,
+      /^review\s*and\s*submit$/i,
+      /^yes,\s*submit$/i,
       /^confirm(\s*submit)?$/i,
       /^finish(\s*(attempt|quiz|assignment))?$/i,
       /^mark\s*(as\s*)?complete(d)?$/i,
@@ -728,6 +812,7 @@
         const txt = normalizeText(
           btn.innerText || btn.value || btn.getAttribute('aria-label')
         );
+        if (nonSubmitWords.test(txt)) return false;
         return submitPatterns.some((re) => re.test(txt));
       }) || null
     );
